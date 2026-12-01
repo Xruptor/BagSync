@@ -45,9 +45,10 @@ local CheckInbox = _G.CheckInbox
 local GetInboxNumItems = _G.GetInboxNumItems
 local GetInboxItem = _G.GetInboxItem
 local GetInboxItemLink = _G.GetInboxItemLink
+local GetInboxHeaderInfo = _G.GetInboxHeaderInfo
+local GetSendMailCOD = _G.GetSendMailCOD
 local GetSendMailItem = _G.GetSendMailItem
 local GetSendMailItemLink = _G.GetSendMailItemLink
-local GetRealmName = _G.GetRealmName
 local GetNumAuctionItems = _G.GetNumAuctionItems
 local GetAuctionItemInfo = _G.GetAuctionItemInfo
 local GetAuctionItemLink = _G.GetAuctionItemLink
@@ -55,6 +56,10 @@ local GetAuctionItemTimeLeft = _G.GetAuctionItemTimeLeft
 local GetPlayerInfoByGUID = _G.GetPlayerInfoByGUID
 local GetProfessions = _G.GetProfessions
 local GetProfessionInfo = _G.GetProfessionInfo
+local GetNumCrafts = _G.GetNumCrafts
+local GetCraftInfo = _G.GetCraftInfo
+local GetCraftItemLink = _G.GetCraftItemLink
+local GetCraftDisplaySkillLine = _G.GetCraftDisplaySkillLine
 local IsReagentBankUnlocked = _G.IsReagentBankUnlocked
 local HasKey = _G.HasKey
 local CanUseVoidStorage = _G.CanUseVoidStorage
@@ -75,6 +80,8 @@ local LastEquipped = _G.INVSLOT_LAST_EQUIPPED
 
 local CURRENCY_QUESTION_ICON = 134400
 local AUCTION_TIMELEFT_SECONDS = { 30*60, 2*60*60, 12*60*60, 48*60*60 } -- reuse to avoid per-scan alloc
+--mail sits in a mailbox for 30 days, or 3 days when it's cash on delivery
+local MAIL_DAYS, MAIL_COD_DAYS = 30, 3
 
 --backup scanner in case C_TooltipInfo doesn't exist
 local scannerTooltip = CreateFrame("GameTooltip", "BagSyncScannerTooltip", UIParent, "GameTooltipTemplate")
@@ -123,6 +130,16 @@ function Scanner:_ResetTooltipsNow()
 	--the true is to set it to silent and not return an error if not found
 	local tooltipModule = BSYC:GetModule("Tooltip", true)
 	if tooltipModule then tooltipModule:ResetLastLink() end
+end
+
+--true if two saved item lists hold the same items in the same order
+local function SameItems(oldItems, newItems)
+	if oldItems == newItems then return true end
+	if not oldItems or not newItems or #oldItems ~= #newItems then return false end
+	for i = 1, #newItems do
+		if oldItems[i] ~= newItems[i] then return false end
+	end
+	return true
 end
 
 --lets add a spam check for this because multiple scanners can be requesting it at same time.
@@ -224,15 +241,16 @@ function Scanner:StartupScans()
 		end
 	end
 
-	--save currency (skip retry logic during startup - if list is empty, save empty and let CURRENCY_DISPLAY_UPDATE fix it)
+	--save currency, if the list isn't loaded yet the saved currencies are kept and the scan is tried again
 	-- Delay by 3 seconds to allow login events (UNIT_INVENTORY_CHANGED, BAG_UPDATE) to settle
 	-- This prevents race conditions where rapid bag updates interrupt currency scanning
 	Debug(BSYC_DL.FINE, "StartupScans - Queueing SaveCurrency with 3-second delay to allow login events to settle")
-	BSYC:StartTimer("StartupCurrency", 3, Scanner, "SaveCurrency", true, true)
+	BSYC:StartTimer("StartupCurrency", 3, Scanner, "SaveCurrency", true)
 	-- Note: CURRENCY_DISPLAY_UPDATE will handle any additional currency updates if needed
 
-	--cleanup the auction DB
+	--cleanup the auction DB and any expired mail
 	Data:CheckExpiredAuctions()
+	Data:CheckExpiredMail()
 
 	--cleanup any unlearned tradeskills
 	self:CleanupProfessions()
@@ -255,20 +273,19 @@ function Scanner:SaveBag(bagtype, bagid)
 		BSYC.db.player[bagtype] = bagDB
 	end
 
-	-- CLEAR FIRST (important!)
-	bagDB[bagid] = nil
-
 	local api = BSYC.API
 	local getNumSlots = api and api.GetContainerNumSlots
 	local getContainerLinkCount = api and api.GetContainerItemLinkCount
 	if not getNumSlots or not getContainerLinkCount then
 		-- API missing on this client; skip scan to avoid errors.
+		bagDB[bagid] = nil
 		return
 	end
 
+	local slotItems
 	local numSlots = getNumSlots(bagid)
 	if numSlots and numSlots > 0 then
-		local slotItems = {}
+		slotItems = {}
 
 		for slot = 1, numSlots do
 			local link, count = getContainerLinkCount(bagid, slot)
@@ -278,11 +295,12 @@ function Scanner:SaveBag(bagtype, bagid)
 				slotItems[#slotItems + 1] = tmpItem
 			end
 		end
-
-		bagDB[bagid] = slotItems
-	else
-		bagDB[bagid] = nil
 	end
+
+	--the catch-all rescans (quests, inventory changes) mostly find nothing new, so leave the saved bag and tooltips alone then
+	if SameItems(bagDB[bagid], slotItems) then return end
+
+	bagDB[bagid] = slotItems
 	self:ResetTooltips()
 end
 
@@ -709,6 +727,15 @@ function Scanner:SaveGuildBank(tabID)
 		end
 	end
 
+	--a full scan also clears out tabs the guild doesn't have anymore
+	if not tabID then
+		for tab in pairs(guildDB.tabs) do
+			if type(tab) ~= "number" or tab > tabMax then
+				guildDB.tabs[tab] = nil
+			end
+		end
+	end
+
 	local player = Unit:GetPlayerInfo()
 	guildDB.money = GetGuildBankMoney()
 	guildDB.faction = player.faction
@@ -744,11 +771,12 @@ local function ParseWarbandSlot(getContainerLinkCount, bagID, slotID)
 	end
 end
 
-function Scanner:SaveWarbandBank(bagID)
-	Debug(BSYC_DL.INFO, "SaveWarbandBank", BSYC.tracking.warband)
+--closedBank is used for a single tab that changed while the bank was closed (crafting with warband reagents)
+function Scanner:SaveWarbandBank(bagID, closedBank)
+	Debug(BSYC_DL.INFO, "SaveWarbandBank", BSYC.tracking.warband, bagID, closedBank)
 	if not BSYC.isWarbandActive then return end
 	if not BSYC.tracking.warband then return end
-	if not Unit.atWarbandBank and not Unit.atBank then return end
+	if not Unit.atWarbandBank and not Unit.atBank and not (closedBank and bagID) then return end
 
 	if not C_Bank or not C_Bank.FetchPurchasedBankTabData then return end
 	if not BankType or not BankType.Account then return end
@@ -847,7 +875,12 @@ function Scanner:SaveMailbox(isShow)
 
 	--scan the inbox
 	if (numInbox > 0) then
+		local now = time()
 		for mailIndex = 1, numInbox do
+			--save when the mail expires, so it can be removed from the mailbox even if the character never checks it again
+			local daysLeft = GetInboxHeaderInfo and select(7, GetInboxHeaderInfo(mailIndex))
+			local mailExp = tonumber(daysLeft) and (now + math.floor(daysLeft * 86400))
+
 			for i = 1, ATTACHMENTS_MAX_RECEIVE do
 				local name, itemID, itemTexture, count = GetInboxItem(mailIndex, i)
 				local link = GetInboxItemLink(mailIndex, i)
@@ -859,6 +892,10 @@ function Scanner:SaveMailbox(isShow)
 						link = BSYC:CreateFakeID(nil, nil, findBattlePet(itemTexture, name, "mail", mailIndex, i))
 					else
 						link = BSYC:ParseItemLink(link, count)
+					end
+
+					if link and mailExp then
+						link = BSYC:EncodeOpts({mailexp=mailExp}, link) or link
 					end
 
 					if link then
@@ -876,14 +913,46 @@ function Scanner:SaveMailbox(isShow)
 	self:ResetTooltips()
 end
 
+local function FindUnitByName(realmDB, lowerName)
+	for unitKey, unitData in pairs(realmDB) do
+		if type(unitData) == "table" and not BSYC.hasMark(unitKey, "©") and unitKey:lower() == lowerName then
+			return unitData, unitKey
+		end
+	end
+end
+
 --mail recipients are typed in by hand, so match the name regardless of case and resolve a realm given as Name-Realm
 local function FindMailRecipient(mailTo)
-	local mailRealm = GetRealmName()
+	mailTo = strtrim and strtrim(mailTo) or mailTo
+
+	--WoW Forever names are unique across the region, so the recipient has no realm and can be on any of our realms
+	if Unit:IsRegionalNames() then
+		local lowerName = mailTo:gsub("%-.*$", ""):lower()
+		local playerRealm = Unit:GetPlayerRealm()
+		local realmDB = BagSyncDB[playerRealm]
+		local unitData, unitKey
+		if realmDB then
+			unitData, unitKey = FindUnitByName(realmDB, lowerName)
+		end
+		if unitData then
+			return unitData, unitKey, playerRealm
+		end
+		for realmKey, otherDB in pairs(BagSyncDB) do
+			if type(otherDB) == "table" and not BSYC.hasMark(realmKey, "§") and otherDB ~= realmDB then
+				unitData, unitKey = FindUnitByName(otherDB, lowerName)
+				if unitData then
+					return unitData, unitKey, realmKey
+				end
+			end
+		end
+		return
+	end
+
+	local mailRealm = Unit:GetPlayerRealm()
 	local target, realm = strmatch(mailTo, "^(.-)%-(.+)$")
 	if target and target ~= "" then
 		mailTo, mailRealm = target, Unit:GetTrueRealmName(realm)
 	end
-	mailTo = strtrim and strtrim(mailTo) or mailTo
 
 	local realmDB = BagSyncDB[mailRealm]
 	if not realmDB then return end
@@ -891,11 +960,9 @@ local function FindMailRecipient(mailTo)
 		return realmDB[mailTo], mailTo, mailRealm
 	end
 
-	local lowerName = mailTo:lower()
-	for unitKey, unitData in pairs(realmDB) do
-		if type(unitData) == "table" and not BSYC.hasMark(unitKey, "©") and unitKey:lower() == lowerName then
-			return unitData, unitKey, mailRealm
-		end
+	local unitData, unitKey = FindUnitByName(realmDB, mailTo:lower())
+	if unitData then
+		return unitData, unitKey, mailRealm
 	end
 end
 
@@ -909,6 +976,8 @@ function Scanner:SendMail(mailTo, addMail)
 
 		Scanner.pendingMail = Scanner.pendingMail or {items={}}
 		Scanner.pendingMail.mailTo = mailTo
+		local isCOD = GetSendMailCOD and (tonumber(GetSendMailCOD()) or 0) > 0
+		Scanner.pendingMail.expires = time() + ((isCOD and MAIL_COD_DAYS or MAIL_DAYS) * 86400)
 		local pendingItems = Scanner.pendingMail.items
 		for i = #pendingItems, 1, -1 do
 			pendingItems[i] = nil
@@ -949,7 +1018,8 @@ function Scanner:SendMail(mailTo, addMail)
 		for i=1, #mailItems do
 			local entry = mailItems[i]
 			if entry.link then
-				tinsert(unitObj.mailbox, entry.link)
+				local link = Scanner.pendingMail.expires and BSYC:EncodeOpts({mailexp=Scanner.pendingMail.expires}, entry.link)
+				tinsert(unitObj.mailbox, link or entry.link)
 			end
 			Debug(BSYC_DL.FINE, "SendMail-Add", mailTo, mailRealm, entry.name, entry.itemID, entry.link)
 		end
@@ -974,7 +1044,7 @@ function Scanner:SaveAuctionHouse()
 
 	local slotItems = {}
 
-	if C_AuctionHouse then
+	if not BSYC.IsLegacyAH then
 		local numActiveAuctions = C_AuctionHouse.GetNumOwnedAuctions()
 
 		--scan the auction house
@@ -1000,7 +1070,8 @@ function Scanner:SaveAuctionHouse()
 						parseLink = BSYC:ParseItemLink(itemObj.itemKey.itemID, itemCount)
 					end
 
-					local encodeStr = parseLink and BSYC:EncodeOpts({auction=expTime}, parseLink)
+					--keep the auctionID so the auction can be found again when it expires, sells or gets cancelled
+					local encodeStr = parseLink and BSYC:EncodeOpts({auction=expTime, aid=itemObj.auctionID}, parseLink)
 					if encodeStr then
 						slotItems[#slotItems + 1] = encodeStr
 					end
@@ -1045,6 +1116,58 @@ function Scanner:SaveAuctionHouse()
 	BSYC.db.player.auction.bag = slotItems
 	BSYC.db.player.auction.count = #slotItems
 	BSYC.db.player.auction.lastscan = time()
+	self:ResetTooltips()
+end
+
+local function GetAuctionItemName(link)
+	local shortID = BSYC:GetShortItemID(link)
+	local getItemInfo = BSYC.API.GetItemInfo
+	if not shortID or not getItemInfo then return end
+	return (getItemInfo(tonumber(shortID) or shortID))
+end
+
+--an auction that expires or gets cancelled is sent back to the mailbox, one that sold is just gone.
+--auctionID is used when the client gives us one, the old auction house only gives us the item name.
+function Scanner:RemoveAuction(auctionID, itemName, toMail)
+	local auction = BSYC.db.player.auction
+	if not auction or not auction.bag or (not auctionID and not itemName) then return end
+	if auctionID then auctionID = tostring(auctionID) end
+
+	local bag = auction.bag
+	local found, foundExp
+
+	for i = 1, #bag do
+		local link, _, qOpts = BSYC:Split(bag[i])
+		if link and qOpts then
+			if auctionID then
+				if qOpts.aid == auctionID then
+					found = i
+					break
+				end
+			elseif GetAuctionItemName(link) == itemName then
+				--more than one auction of the same item, so take the one closest to expiring
+				local exp = tonumber(qOpts.auction) or 0
+				if not found or exp < foundExp then
+					found, foundExp = i, exp
+				end
+			end
+		end
+	end
+	Debug(BSYC_DL.INFO, "RemoveAuction", auctionID, itemName, toMail, found)
+	if not found then return end
+
+	local entry = table.remove(bag, found)
+	auction.count = #bag
+
+	if toMail and BSYC.tracking.mailbox then
+		if not BSYC.db.player.mailbox then BSYC.db.player.mailbox = {} end
+		--keep the item options (bonusIDs, pet data) but drop the auction ones
+		local mailLink = BSYC:EncodeOpts({mailexp=time() + (MAIL_DAYS * 86400)}, entry, {auction=true, aid=true})
+		if mailLink then
+			tinsert(BSYC.db.player.mailbox, mailLink)
+		end
+	end
+
 	self:ResetTooltips()
 end
 
@@ -1141,93 +1264,73 @@ function Scanner:ProcessCurrencyTransfer(doCurrentPlayer, sourceGUID, currencyID
 	self:ResetTooltips()
 end
 
--- Helper: Initialize currency scan and check API readiness
-local function InitializeCurrencyScan(getCurrencyListSize, getCurrencyListInfo)
-	-- Check if the API is ready - if not, return retry info
-	if not (getCurrencyListSize and getCurrencyListInfo) then
-		return nil, "API_NOT_READY"
-	end
+--the currency list can still be empty right after login, try again a few times before leaving it to CURRENCY_DISPLAY_UPDATE
+local CURRENCY_MAX_RETRIES = 5
 
-	-- Check if the list has any data - if listSize is 0 or nil, the currency
-	-- data hasn't loaded from server yet. Return retry info.
-	local listSize = getCurrencyListSize()
-	if not listSize or listSize == 0 then
-		return nil, "LIST_NOT_READY"
-	end
-
-	return listSize, "READY"
-end
-
--- Helper: Handle retry logic for currency scanning
-local function RetryCurrencyScan(self, retryKey, retryReason, playerKey, showDebug)
-	if not retryKey then
-		-- No player key available - don't save empty table
-		-- CURRENCY_DISPLAY_UPDATE will retry when player data is ready
-		if showDebug then Debug(BSYC_DL.WARN, "SaveCurrency -> (Deferred: No Player Key -", retryReason, ")") end
-		self:ResetTooltips()
-		return false
-	end
-
-	self[retryKey] = (self[retryKey] or 0) + 1
-	if self[retryKey] <= 5 then
-		Debug(BSYC_DL.INFO, "SaveCurrency", "Retry", self[retryKey], retryReason, "player:", playerKey)
-		BSYC:StartTimer("SaveCurrency_Retry", 1, Scanner, "SaveCurrency", false)
-		self:ResetTooltips()
-		return false
+local function RetryCurrencyScan(self, reason)
+	self.currencyRetries = (self.currencyRetries or 0) + 1
+	if self.currencyRetries <= CURRENCY_MAX_RETRIES then
+		Debug(BSYC_DL.INFO, "SaveCurrency", "Retry", self.currencyRetries, reason)
+		BSYC:StartTimer("SaveCurrency_Retry", 2, Scanner, "SaveCurrency", false)
 	else
-		-- Max retries reached - defer to CURRENCY_DISPLAY_UPDATE instead of saving empty table
-		-- Reset retry counter so CURRENCY_DISPLAY_UPDATE can trigger a fresh save
-		Debug(BSYC_DL.WARN, "SaveCurrency", "Max retries reached, deferring to CURRENCY_DISPLAY_UPDATE, player:", playerKey)
-		self[retryKey] = nil
-		self:ResetTooltips()
-		return false
+		Debug(BSYC_DL.WARN, "SaveCurrency", "Max retries reached, waiting for CURRENCY_DISPLAY_UPDATE", reason)
+		self.currencyRetries = nil
 	end
 end
 
--- Helper: Expand all currency headers
+--C_CurrencyInfo.ExpandCurrencyList takes true/false, the older global used on Classic takes 1/0
+local function ExpandCurrencyHeader(expandCurrencyList, index, expand)
+	local currencyInfo = _G.C_CurrencyInfo
+	if currencyInfo and currencyInfo.ExpandCurrencyList == expandCurrencyList then
+		return pcall(expandCurrencyList, index, expand)
+	end
+	return pcall(expandCurrencyList, index, expand and 1 or 0)
+end
+
+-- Helper: Expand all currency headers, returns the ones we opened so they can be closed again after the scan.
+-- Expanding a header adds its currencies right after it, so a single pass forward also reaches any headers inside it.
 local function ExpandAllCurrencyHeaders(expandCurrencyList, getCurrencyListSize, getCurrencyListInfo)
-	if not expandCurrencyList then return end
+	local expanded = {}
+	if not expandCurrencyList then return expanded end
 
-	for _ = 1, 50 do
-		local expandedAny = false
-		local listSize = getCurrencyListSize()
-
-		-- Safety check: if listSize becomes 0 or nil during expansion, stop
-		if not listSize or listSize == 0 then
-			break
-		end
-
-		for i = 1, listSize do
-			--Retail returns a table; Classic/WotLK can return multiple values.
-			local currencyInfoOrName, isHeaderFlag, isHeaderExpandedFlag = getCurrencyListInfo(i)
-
-			-- Handle nil returns from getCurrencyListInfo - can happen due to race conditions
-			if currencyInfoOrName then
-				local isHeader, isExpanded
-				if type(currencyInfoOrName) == "table" then
-					-- Currency info tables from C_CurrencyInfo.GetCurrencyListInfo are safe to read
-					isHeader = currencyInfoOrName.isHeader
-					isExpanded = currencyInfoOrName.isHeaderExpanded
+	Scanner.isScanningCurrency = true
+	local index = 1
+	while index <= (getCurrencyListSize() or 0) and index <= 2000 do
+		--Retail returns a table; Classic/WotLK can return multiple values.
+		local currencyInfoOrName, isHeaderFlag, isHeaderExpandedFlag = getCurrencyListInfo(index)
+		if currencyInfoOrName then
+			local isHeader, isExpanded
+			if type(currencyInfoOrName) == "table" then
+				isHeader = currencyInfoOrName.isHeader
+				isExpanded = currencyInfoOrName.isHeaderExpanded
+			else
+				isHeader = isHeaderFlag
+				isExpanded = isHeaderExpandedFlag
+			end
+			if isHeader and not isExpanded then
+				local ok, err = ExpandCurrencyHeader(expandCurrencyList, index, true)
+				if ok then
+					expanded[#expanded + 1] = index
 				else
-					isHeader = isHeaderFlag
-					isExpanded = isHeaderExpandedFlag
-				end
-				if isHeader and not isExpanded then
-					-- Wrap expansion in pcall to catch any errors and continue
-					local ok, err = pcall(expandCurrencyList, i, true)
-					if not ok then
-						Debug(BSYC_DL.WARN, "SaveCurrency", "expandCurrencyList failed at index", i, "error:", tostring(err))
-					else
-						expandedAny = true
-					end
+					Debug(BSYC_DL.WARN, "SaveCurrency", "expandCurrencyList failed at index", index, "error:", tostring(err))
 				end
 			end
 		end
-
-		if not expandedAny then
-			break
-		end
+		index = index + 1
 	end
+	Scanner.isScanningCurrency = false
+
+	return expanded
+end
+
+--put the currency window back the way the player had it, last header first so the earlier indexes stay valid
+local function CollapseCurrencyHeaders(expandCurrencyList, expanded)
+	if #expanded == 0 then return end
+	Scanner.isScanningCurrency = true
+	for i = #expanded, 1, -1 do
+		ExpandCurrencyHeader(expandCurrencyList, expanded[i], false)
+	end
+	Scanner.isScanningCurrency = false
 end
 
 -- Helper: Process a single currency list entry
@@ -1274,14 +1377,24 @@ local function ProcessCurrencyListEntry(getCurrencyListInfo, getCurrencyListLink
 	return lastHeader, 0
 end
 
--- Helper: Save empty currency table and initialize DB
-local function SaveEmptyCurrencyTable()
-	if not BSYC.db then BSYC.db = {} end
-	if not BSYC.db.player then BSYC.db.player = {} end
-	BSYC.db.player.currency = {}
+--a single currency changed and we already have it saved, just update the amount instead of scanning the whole list
+function Scanner:UpdateCurrency(currencyID, quantity)
+	if not BSYC.tracking.currency then return false end
+	currencyID, quantity = tonumber(currencyID), tonumber(quantity)
+	if not currencyID or not quantity then return false end
+
+	local currency = BSYC.db.player and BSYC.db.player.currency
+	local entry = currency and currency[currencyID]
+	if not entry then return false end
+
+	if entry.count ~= quantity then
+		entry.count = quantity
+		self:ResetTooltips()
+	end
+	return true
 end
 
-function Scanner:SaveCurrency(showDebug, skipRetry)
+function Scanner:SaveCurrency(showDebug)
 	if not BSYC:CanDoCurrency() then
 		return false
 	end
@@ -1291,7 +1404,7 @@ function Scanner:SaveCurrency(showDebug, skipRetry)
 
 	local player = Unit:GetPlayerInfo(true)
 
-	if showDebug then Debug(BSYC_DL.INFO, "SaveCurrency", BSYC.tracking.currency, player and player.name, skipRetry, player and player.realm) end --this function gets spammed like crazy sometimes, so only show debug when requested
+	if showDebug then Debug(BSYC_DL.INFO, "SaveCurrency", BSYC.tracking.currency, player and player.name, player and player.realm) end --this function gets spammed like crazy sometimes, so only show debug when requested
 	if not BSYC.tracking.currency then
 		return false
 	end
@@ -1305,54 +1418,27 @@ function Scanner:SaveCurrency(showDebug, skipRetry)
 	local getCurrencyListLink = BSYC.API and BSYC.API.GetCurrencyListLink
 	local expandCurrencyList = BSYC.API and BSYC.API.ExpandCurrencyList
 
-	-- Per-player retry counter to prevent cross-character contamination
-	-- Use fallback key if player info is not available yet (happens during early startup)
-	local playerKey = player and (player.name .. "-" .. (player.realm or ""))
-	local retryKey
-	if playerKey then
-		retryKey = "_currencyRetryCount_" .. playerKey:gsub("[^%w_]", "_")
-	else
-		-- Fallback for early startup when player info isn't available yet
-		-- This allows retries to be queued even without full player information
-		retryKey = "_currencyRetryCount_startup_pending"
-	end
-
-	-- If skipRetry is true, bypass all retry logic and save whatever we have
-	-- This is used when retry attempts have been exhausted or when CURRENCY_DISPLAY_UPDATE forces a save
-	if skipRetry then
-		-- Skip all retry logic and proceed directly to saving
-		if showDebug then Debug(BSYC_DL.INFO, "SaveCurrency", "skipRetry=true, proceeding to save") end
-	else
-		-- Check API readiness and handle retries
-		local _, status = InitializeCurrencyScan(getCurrencyListSize, getCurrencyListInfo)
-
-		if status ~= "READY" then
-			local retryReason = status == "API_NOT_READY" and "API not ready yet" or "listSize not ready yet"
-			if not RetryCurrencyScan(self, retryKey, retryReason, playerKey, showDebug) then
-				return false
-			end
-		end
-
-		-- Reset retry count on success
-		if retryKey then
-			self[retryKey] = nil
-		end
+	if not getCurrencyListSize or not getCurrencyListInfo then
+		Debug(BSYC_DL.WARN, "SaveCurrency", "Currency API not available")
+		return false
 	end
 
 	--first lets expand everything just in case (supports both retail-table and classic multi-return APIs)
-	ExpandAllCurrencyHeaders(expandCurrencyList, getCurrencyListSize, getCurrencyListInfo)
+	local expandedHeaders = ExpandAllCurrencyHeaders(expandCurrencyList, getCurrencyListSize, getCurrencyListInfo)
 
 	local currencyCount = 0
 
 	-- Re-fetch listSize as it may have changed during expansion
 	local listSize = getCurrencyListSize()
 
-	-- Safety check: if listSize is 0 or nil, exit early
+	--an empty list here means the currency list isn't loaded, keep what we already have saved instead of wiping it
 	if not listSize or listSize == 0 then
-		SaveEmptyCurrencyTable()
-		self:ResetTooltips()
+		CollapseCurrencyHeaders(expandCurrencyList, expandedHeaders)
+		Debug(BSYC_DL.WARN, "SaveCurrency", "Empty currency list, keeping saved currencies")
+		RetryCurrencyScan(self, "Empty currency list")
 		return false
 	end
+	self.currencyRetries = nil
 
 	for i = 1, listSize do
 		local newLastHeader, count = ProcessCurrencyListEntry(getCurrencyListInfo, getCurrencyListLink, i, lastHeader, slotItems)
@@ -1360,36 +1446,17 @@ function Scanner:SaveCurrency(showDebug, skipRetry)
 		currencyCount = currencyCount + count
 	end
 
+	CollapseCurrencyHeaders(expandCurrencyList, expandedHeaders)
+
 	if showDebug then Debug(BSYC_DL.INFO, "SaveCurrency -> (Index & Saved) CurrencyCount=",currencyCount, player and player.name, "listSize=", listSize) end --this function gets spammed like crazy sometimes, so only show debug when requested
 
-	-- Verify we have a valid player and database before saving
-	if not player then
-		self:ResetTooltips()
-		return listSize and listSize > 0
-	end
-
-	if not BSYC.db or not BSYC.db.player then
-		if not BSYC.db then BSYC.db = {} end
-		if not BSYC.db.player then BSYC.db.player = {} end
+	if not player or not BSYC.db or not BSYC.db.player then
+		return true
 	end
 
 	BSYC.db.player.currency = slotItems
 	self:ResetTooltips()
-
-	-- Log if we saved an empty table for debugging purposes
-	if currencyCount == 0 and showDebug then
-		if listSize and listSize > 0 then
-			Debug(BSYC_DL.INFO, "SaveCurrency -> User has 0 currencies (list was ready, count=0)")
-		else
-			Debug(BSYC_DL.WARN, "SaveCurrency -> Saved empty currency table for", player and player.name or "unknown", "- listSize was 0, currency list not loaded yet")
-		end
-	end
-
-	local returnValue = listSize and listSize > 0
-
-	-- Return true if the currency list was loaded from server (listSize > 0), false if not ready
-	-- This distinguishes between "list not loaded" (need fallback) and "user has 0 currencies" (no fallback needed)
-	return returnValue
+	return true
 end
 
 function Scanner:SaveProfessions(bypassCleanup)
@@ -1522,33 +1589,14 @@ local function GetProfessionLevelsForSkillLine(skillLineID, skillLineName)
 end
 
 -- Helper: Process a single profession category
-local function ProcessProfessionCategory(categoryID, parentIDSlot, catCheck, orderIndex, categoryCount)
+local function ProcessProfessionCategory(categoryID, parentIDSlot, catCheck, orderIndex, categoryCount, recipeCategories)
 	local categoryData = C_TradeSkillUI.GetCategoryInfo(categoryID)
 	if not categoryData or not categoryData.categoryID then
 		return orderIndex, categoryCount
 	end
 
-	local shouldProcess = false
-
-	-- Old way: check if skillLineCurrentLevel > 0
-	if categoryData.skillLineCurrentLevel and categoryData.skillLineCurrentLevel > 0 then
-		shouldProcess = true
-	end
-
-	-- New way: also process if we have recipes in this category
-	if not shouldProcess then
-		Scanner.recipeIDs = Scanner.recipeIDs or {}
-		local recipeCountForCat = 0
-		for _, recipeID in ipairs(Scanner.recipeIDs) do
-			local recipeData = C_TradeSkillUI.GetRecipeInfo(recipeID)
-			if recipeData and recipeData.categoryID == categoryID then
-				recipeCountForCat = recipeCountForCat + 1
-			end
-		end
-		if recipeCountForCat > 0 then
-			shouldProcess = true
-		end
-	end
+	-- process it if it has a skill level, or if any of our recipes are in this category
+	local shouldProcess = (categoryData.skillLineCurrentLevel and categoryData.skillLineCurrentLevel > 0) or recipeCategories[categoryID]
 
 	if shouldProcess then
 		parentIDSlot.categories = parentIDSlot.categories or {}
@@ -1584,15 +1632,14 @@ local function CountCategories(categories)
 end
 
 -- Helper: Collect all profession recipes by category
-local function CollectProfessionRecipes(parentIDSlot, catCheck)
-	Scanner.recipeIDs = Scanner.recipeIDs or {}
+local function CollectProfessionRecipes(parentIDSlot, catCheck, recipeInfos)
 	local recipesByCategory = {}
 	local seenRecipeIDs = {}
 	local recipeCount = 0
 
 	--store the recipes
-	for i = 1, #Scanner.recipeIDs do
-		local recipeData = C_TradeSkillUI.GetRecipeInfo(Scanner.recipeIDs[i])
+	for i = 1, #recipeInfos do
+		local recipeData = recipeInfos[i]
 		if recipeData then
 			if recipeData.learned then
 				local categoryID = recipeData.categoryID
@@ -1680,11 +1727,23 @@ function Scanner:SaveProfessionsRetail(playerName)
 	if parentRank then parentIDSlot.skillLineCurrentLevel = parentRank end
 	if parentMaxRank then parentIDSlot.skillLineMaxLevel = parentMaxRank end
 
-	for _, categoryID in ipairs(categories) do
-		orderIndex, categoryCount = ProcessProfessionCategory(categoryID, parentIDSlot, catCheck, orderIndex, categoryCount)
+	--grab the recipe info once, a profession can have well over a thousand recipes
+	local recipeInfos, recipeCategories = {}, {}
+	for i = 1, #recipeIDs do
+		local recipeData = C_TradeSkillUI.GetRecipeInfo(recipeIDs[i])
+		if recipeData then
+			recipeInfos[#recipeInfos + 1] = recipeData
+			if recipeData.categoryID then
+				recipeCategories[recipeData.categoryID] = true
+			end
+		end
 	end
 
-	local recipesByCategory, recipeCount = CollectProfessionRecipes(parentIDSlot, catCheck)
+	for _, categoryID in ipairs(categories) do
+		orderIndex, categoryCount = ProcessProfessionCategory(categoryID, parentIDSlot, catCheck, orderIndex, categoryCount, recipeCategories)
+	end
+
+	local recipesByCategory, recipeCount = CollectProfessionRecipes(parentIDSlot, catCheck, recipeInfos)
 
 	--finalize recipe strings using the existing DB format: "|<id>|<id>|..."
 	local recipeStringCount = 0
@@ -1866,6 +1925,49 @@ function Scanner:SaveProfessionsClassic(playerName)
 	SaveClassicProfessionData(professionSkillLine, professionName, professionRank, professionMaxRank, recipeList, recipeCount)
 
 	Debug(BSYC_DL.INFO, "SaveProfessionsClassic [Complete] -", professionName, recipeCount, "recipes saved")
+end
+
+--Classic Era and TBC use a separate Craft window for Enchanting, the trade skill functions don't see those recipes
+function Scanner:SaveCraftProfession()
+	Debug(BSYC_DL.INFO, "SaveCraftProfession", BSYC.tracking.professions)
+	if not BSYC:CanDoProfessions() or not BSYC.tracking.professions then return end
+	if not GetNumCrafts or not GetCraftInfo or not GetCraftItemLink or not GetCraftDisplaySkillLine then return end
+
+	local numCrafts = GetNumCrafts()
+	if not numCrafts or numCrafts == 0 then return end
+
+	--Beast Training uses the Craft window too, but it isn't a profession and has no skill line
+	local professionName, professionRank, professionMaxRank = GetCraftDisplaySkillLine()
+	if not professionName then return end
+
+	local professionSkillLine, rank, maxRank = FindProfessionSkillLine(professionName, 0)
+	if professionSkillLine then
+		professionRank, professionMaxRank = rank or professionRank, maxRank or professionMaxRank
+	else
+		local hash = 0
+		for i = 1, #professionName do
+			hash = (hash * 31 + string.byte(professionName, i)) % 0x100000000
+		end
+		professionSkillLine = tostring(hash)
+	end
+
+	local recipeList, seen = {}, {}
+	for i = 1, numCrafts do
+		local craftName, _, craftType = GetCraftInfo(i)
+		if craftName and craftType ~= "header" then
+			local link = GetCraftItemLink(i)
+			local recipeID = link and tonumber(link:match("enchant:(%d+)"))
+			if recipeID and not seen[recipeID] then
+				seen[recipeID] = true
+				recipeList[#recipeList + 1] = tostring(recipeID)..":enchant"
+			end
+		end
+	end
+	if #recipeList == 0 then return end
+
+	if not BSYC.db.player.professions then BSYC.db.player.professions = {} end
+	SaveClassicProfessionData(professionSkillLine, professionName, professionRank, professionMaxRank, recipeList, #recipeList)
+	Debug(BSYC_DL.INFO, "SaveCraftProfession [Complete] -", professionName, #recipeList, "recipes saved")
 end
 
 function Scanner:CleanupProfessions()

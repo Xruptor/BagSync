@@ -20,7 +20,7 @@ local L = BSYC.L
 local _G = _G
 local type, tostring, tonumber, select = type, tostring, tonumber, select
 local pairs = pairs
-local str_format, str_len, str_lower, str_sub, str_match = string.format, string.len, string.lower, string.sub, string.match
+local str_format, str_len, str_lower, str_match = string.format, string.len, string.lower, string.match
 local tinsert, tconcat, tsort = table.insert, table.concat, table.sort
 local wipe = wipe
 local BreakUpLargeNumbers = BreakUpLargeNumbers
@@ -29,13 +29,12 @@ local CreateTextureMarkup = CreateTextureMarkup
 local CreateAtlasMarkup = CreateAtlasMarkup
 local hooksecurefunc = hooksecurefunc
 local issecure = issecure
-local GetRealmName = GetRealmName
 
-local CURRENT_REALM = type(GetRealmName) == "function" and GetRealmName() or nil
+local CURRENT_REALM
 
 local function GetCurrentRealm()
-	if not CURRENT_REALM and type(GetRealmName) == "function" then
-		CURRENT_REALM = GetRealmName()
+	if not CURRENT_REALM then
+		CURRENT_REALM = Unit:GetPlayerRealm()
 	end
 	return CURRENT_REALM or ""
 end
@@ -99,7 +98,7 @@ local function RGBPercToHex(r, g, b)
 	return str_format("%02x%02x%02x", r*255, g*255, b*255)
 end
 
-local function GetTotalForItem(data, itemID, useUniqueTotals)
+local function GetTotalForItem(data, itemID)
 	if not data or #data == 0 then return 0 end
 
 	local total = 0
@@ -107,7 +106,8 @@ local function GetTotalForItem(data, itemID, useUniqueTotals)
 		local entry = data[i]
 		if entry then
 			local link, count = BSYC:Split(entry, true)
-			if useUniqueTotals then link = BSYC:GetShortItemID(link) end
+			--older saved data can still have bonusIDs on the itemID, so always compare by the base itemID
+			link = BSYC:GetShortItemID(link)
 
 			if link and link == itemID then
 				total = total + (count or 1)
@@ -259,7 +259,6 @@ end
 -- options that change what the tooltip shows, used to build the tooltip cache signature
 local TOOLTIP_SIG_OPTIONS = {
 	-- Count-affecting options
-	enableShowUniqueItemsTotals = true,
 	showCurrentCharacterOnly = true,
 	showBLCurrentCharacterOnly = true,
 	enableWhitelist = true,
@@ -310,6 +309,9 @@ local function BuildTooltipSignature(self, opts, allowSig, advUnitList, showExtT
 end
 
 local function SortTotals(a, b)
+	if a.count == b.count then
+		return a.sortIndex < b.sortIndex or (a.sortIndex == b.sortIndex and SortStrKey(a.unitObj and a.unitObj.name) < SortStrKey(b.unitObj and b.unitObj.name))
+	end
 	return a.count > b.count
 end
 
@@ -317,10 +319,13 @@ local function SortCustom(a, b)
 	local ap, bp = SortPinKey(a), SortPinKey(b)
 	if ap ~= bp then return ap < bp end
 
-	local aSort = a.unitObj and a.unitObj.data and a.unitObj.data.SortIndex
-	local bSort = b.unitObj and b.unitObj.data and b.unitObj.data.SortIndex
+	--units with a custom sort index come first, the same as the sort order window
+	local aSort = a.unitObj and a.unitObj.data and tonumber(a.unitObj.data.SortIndex)
+	local bSort = b.unitObj and b.unitObj.data and tonumber(b.unitObj.data.SortIndex)
 	if aSort and bSort then
-		return aSort < bSort
+		if aSort ~= bSort then return aSort < bSort end
+	elseif aSort or bSort then
+		return aSort ~= nil
 	end
 
 	if a.sortIndex == b.sortIndex then
@@ -945,7 +950,7 @@ function Tooltip:ColorizeUnit(unitObj, bypass, forceRealm, forceXRBNET, tagAtEnd
 	elseif opts.enableRealmAstrickName then
 		realm = "*"
 	elseif opts.enableRealmShortName then
-		realm = str_sub(unitObj.realm, 1, 5)
+		realm = Unit:GetShortRealmName(unitObj.realm)
 	elseif forceRealm then
 		realm = unitObj.realm
 	else
@@ -957,7 +962,7 @@ function Tooltip:ColorizeUnit(unitObj, bypass, forceRealm, forceXRBNET, tagAtEnd
 	if opts.enableCurrentRealmName and unitObj.realm == currentRealm then
 		realm = unitObj.realm
 		if opts.enableCurrentRealmShortName then
-			realm = str_sub(realm, 1, 5)
+			realm = Unit:GetShortRealmName(realm)
 		end
 		addStr = self:HexColor(colors.currentrealm, "["..realm.."]")
 	else
@@ -998,15 +1003,13 @@ function Tooltip:GetEquipBags(target, unitObj, itemID, countList)
 	if not unitObj.data.equipbags or not unitObj.data.equipbags[target] then return 0 end
 	if target == "bank" and BSYC.IsBankTabsActive and not BSYC.IsBankBagSlotsActive then return 0 end
 
-	local useUniqueTotals = BSYC.options.enableShowUniqueItemsTotals
-
 	local iCount = 0
 	local tmpSlots = WipeTable(self.__scratchSlots or {})
 	self.__scratchSlots = tmpSlots
 
 	for i=1, #unitObj.data.equipbags[target] do
 		local link, count, qOpts = BSYC:Split(unitObj.data.equipbags[target][i], false)
-		if useUniqueTotals then link = BSYC:GetShortItemID(link) end
+		link = BSYC:GetShortItemID(link)
 		if link then
 			if link == itemID and qOpts and qOpts.bagslot then
 				tinsert(tmpSlots, tostring(qOpts.bagslot))
@@ -1030,12 +1033,11 @@ function Tooltip:AddItems(unitObj, itemID, target, countList)
 	if not unitObj.data then return total end
 
 	local tracking = BSYC.tracking
-	local useUniqueTotals = BSYC.options.enableShowUniqueItemsTotals
 
 	if unitObj.data[target] and tracking[target] then
 		if target == "bag" or target == "bank" or target == "reagents" then
 			for bagID, bagData in pairs(unitObj.data[target] or {}) do
-				local bTotal = GetTotalForItem(bagData, itemID, useUniqueTotals)
+				local bTotal = GetTotalForItem(bagData, itemID)
 				total = total + bTotal
 
 				if target == "bank" and BSYC.IsBankTabsActive and BSYC.options.showBankTabs and bTotal > 0 then
@@ -1050,14 +1052,14 @@ function Tooltip:AddItems(unitObj, itemID, target, countList)
 				total = total + self:GetEquipBags(target, unitObj, itemID, countList)
 			end
 		elseif target == "auction" then
-			total = GetTotalForItem(unitObj.data[target].bag or {}, itemID, useUniqueTotals)
+			total = GetTotalForItem(unitObj.data[target].bag or {}, itemID)
 		elseif target == "equip" or target == "void" or target == "mailbox" then
-			total = GetTotalForItem(unitObj.data[target] or {}, itemID, useUniqueTotals)
+			total = GetTotalForItem(unitObj.data[target] or {}, itemID)
 		end
 	end
 	if target == "guild" and tracking.guild then
 		for tabID, tabData in pairs(unitObj.data.tabs or {}) do
-			local tabCount = GetTotalForItem(tabData, itemID, useUniqueTotals)
+			local tabCount = GetTotalForItem(tabData, itemID)
 			if tabCount > 0 and BSYC.options.showGuildTabs then
 				if not countList.gtab then countList.gtab = {} end
 				tinsert(countList.gtab, tabID)
@@ -1068,7 +1070,7 @@ function Tooltip:AddItems(unitObj, itemID, target, countList)
 
 	if target == "warband" and tracking.warband then
 		for tabID, tabData in pairs(unitObj.data.tabs or {}) do
-			local tabCount = GetTotalForItem(tabData, itemID, useUniqueTotals)
+			local tabCount = GetTotalForItem(tabData, itemID)
 			if tabCount > 0 and BSYC.options.showWarbandTabs then
 				if not countList.wtab then countList.wtab = {} end
 				tinsert(countList.wtab, tabID)
@@ -1405,7 +1407,7 @@ function Tooltip:TallyUnits(objTooltip, link, source, isBattlePet)
 	local personalBlacklist
 	skipTally, personalBlacklist = CheckBlacklistAndWhitelist(shortID, shortNum, opts, skipTally)
 
-	if opts.enableShowUniqueItemsTotals then link = shortID end
+	link = shortID
 
 	local grandTotal = 0
 	local unitList = {}

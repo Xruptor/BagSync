@@ -207,7 +207,10 @@ function BSYC:RegisterEvent(eventName, method, arg)
 
 	BSYC._eventHandlers[eventName] = BSYC._eventHandlers[eventName] or {}
 	BSYC._eventHandlers[eventName][obj] = handler
-	pcall(eventFrame.RegisterEvent, eventFrame, eventName)
+	--events that don't exist on this client are skipped, show them in debug so a renamed event doesn't go unnoticed
+	if not pcall(eventFrame.RegisterEvent, eventFrame, eventName) and BSYC.DEBUG and BSYC_DL then
+		BSYC.DEBUG(BSYC_DL.WARN, "Events", "UnknownEvent", eventName)
+	end
 end
 
 function BSYC:UnregisterEvent(eventName)
@@ -400,8 +403,24 @@ local function createDescription(parent, text, y, fontTemplate)
 	return fs, y - (fs:GetStringHeight() + 10)
 end
 
+--the InterfaceOptions/Options templates are only kept around in DeprecatedTemplates.xml, use the templates they inherit from
+--and fall back to the old ones if a client doesn't have them
+local function pickTemplate(template, fallback)
+	local xmlUtil = _G.C_XMLUtil
+	if xmlUtil and xmlUtil.GetTemplateInfo then
+		local ok, info = pcall(xmlUtil.GetTemplateInfo, template)
+		if ok and info then return template end
+		return fallback
+	end
+	return fallback
+end
+
+local CHECKBOX_TEMPLATE = pickTemplate("UICheckButtonTemplate", "InterfaceOptionsCheckButtonTemplate")
+local SLIDER_TEMPLATE = pickTemplate("UISliderTemplateWithLabels", "OptionsSliderTemplate")
+
 local function createCheckbox(parent, label, y)
-	local cb = CreateFrame("CheckButton", uiName("Check"), parent, "InterfaceOptionsCheckButtonTemplate")
+	local cb = CreateFrame("CheckButton", uiName("Check"), parent, CHECKBOX_TEMPLATE)
+	cb:SetSize(26, 26)
 	cb:SetPoint("TOPLEFT", parent, "TOPLEFT", 16, y)
 	local textRegion = cb.Text or _G[cb:GetName() .. "Text"]
 	if textRegion then
@@ -468,7 +487,8 @@ local function createColorRow(parent, label, y)
 end
 
 local function createSlider(parent, label, y)
-	local slider = CreateFrame("Slider", uiName("Slider"), parent, "OptionsSliderTemplate")
+	local slider = CreateFrame("Slider", uiName("Slider"), parent, SLIDER_TEMPLATE)
+	slider:SetHeight(17)
 	slider:SetPoint("TOPLEFT", parent, "TOPLEFT", 16, y)
 	slider:SetPoint("RIGHT", parent, "RIGHT", -46, 0)
 	local textRegion = slider.Text or _G[slider:GetName() .. "Text"]

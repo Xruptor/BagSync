@@ -67,7 +67,6 @@ local optionsDefaults = {
 	enableRealmShortName = false,
 	enableLoginVersionInfo = true,
 	enableFactionIcons = false,
-	enableShowUniqueItemsTotals = true,
 	enableRealmNames = true,
 	showGuildInGoldTooltip = true,
 	focusSearchEditBox = false,
@@ -249,14 +248,13 @@ function Data:OnEnable()
 	local realm = player.realm
 	currentPlayerRealm = realm
 	self:MigrateLegacyRealm(realm)
+	self:MigrateForeverRealms(realm, player.name, player.guid)
 	BagSyncDB[realm] = BagSyncDB[realm] or {}
 	BSYC.db.realm = BagSyncDB[realm]
 
 	--player DB
 	local name = player.name
-	if BSYC.IsForever then
-		self:MigrateForeverPlayerKey(BSYC.db.realm, name, player.guid)
-	end
+	self:MigratePlayerKey(BSYC.db.realm, name, player.guid)
 	BSYC.db.realm[name] = BSYC.db.realm[name] or {}
 
 	local playerDB = BSYC.db.realm[name]
@@ -269,7 +267,7 @@ function Data:OnEnable()
 
 	--set tracking defaults
 	BSYC:SetDefaults("tracking", trackingDefaults)
-	BSYC.tracking = BSYC.options.tracking
+	BSYC:SetupTracking()
 
 	--setup the default colors
 	BSYC:SetDefaults("colors", colorsDefaults)
@@ -323,46 +321,55 @@ function Data:OnEnable()
 	end
 end
 
---Forever characters used to be saved under their first name only, so alts with the same first name overwrote each other.
---Move the old entry to the full name, but only if the GUID says it belongs to this character.
-function Data:MigrateForeverPlayerKey(realmDB, fullName, guid)
-	if not realmDB or not fullName or not guid then return end
-	if realmDB[fullName] then return end
+--A character keeps its GUID through a name change, so if we don't have an entry for this name yet look for one saved under
+--a different name with the same GUID and move it over.  Otherwise the old name stays behind with data that never updates.
+--This also covers Forever characters that used to be saved under their first name only.
+function Data:MigratePlayerKey(realmDB, name, guid)
+	if not realmDB or not name or name == "" or name == _G.UNKNOWNOBJECT or not guid then return end
+	if realmDB[name] then return end
 
+	local oldKey
 	local legacyName = Unit:GetLegacyPlayerName()
-	if not legacyName or legacyName == "" or legacyName == fullName then return end
-
-	local legacyData = realmDB[legacyName]
-	if type(legacyData) ~= "table" or legacyData.guid ~= guid then return end
-
-	realmDB[fullName] = legacyData
-	realmDB[legacyName] = nil
-	Debug(BSYC_DL.INFO, "MigrateForeverPlayerKey", legacyName, "->", fullName)
-end
-
---older versions saved some realms with a bad space in them ("Realm 5 PvE" as "Realm 5 Pv E"), move that data back to the real realm
-function Data:MigrateLegacyRealm(realm)
-	local legacyRealm = Unit:GetLegacyRealmName(realm)
-	if not legacyRealm or legacyRealm == realm then return end
-
-	local legacyDB = BagSyncDB[legacyRealm]
-	if type(legacyDB) ~= "table" then return end
-
-	local realmDB = BagSyncDB[realm] or {}
-	BagSyncDB[realm] = realmDB
-	for unitKey, unitData in pairs(legacyDB) do
-		if realmDB[unitKey] == nil then
-			realmDB[unitKey] = unitData
+	if legacyName and legacyName ~= name and type(realmDB[legacyName]) == "table" and realmDB[legacyName].guid == guid then
+		oldKey = legacyName
+	else
+		for unitKey, unitData in pairs(realmDB) do
+			if type(unitData) == "table" and unitData.guid == guid and not hasMark(unitKey, "©") then
+				oldKey = unitKey
+				break
+			end
 		end
 	end
-	BagSyncDB[legacyRealm] = nil
+	if not oldKey then return end
+
+	realmDB[name] = realmDB[oldKey]
+	realmDB[oldKey] = nil
+
+	--the custom sort order is saved with the character data, so it moves along with it
+	self:ResetTooltipCache()
+	Debug(BSYC_DL.INFO, "MigratePlayerKey", oldKey, "->", name)
+end
+
+--moves everything saved under one realm into another, anything already in the new realm is kept
+local function MergeRealm(fromRealm, toRealm)
+	local fromDB = BagSyncDB[fromRealm]
+	if type(fromDB) ~= "table" or fromRealm == toRealm then return end
+
+	local toDB = BagSyncDB[toRealm] or {}
+	BagSyncDB[toRealm] = toDB
+	for unitKey, unitData in pairs(fromDB) do
+		if toDB[unitKey] == nil then
+			toDB[unitKey] = unitData
+		end
+	end
+	BagSyncDB[fromRealm] = nil
 
 	--characters point to their guild by realm, FixDB removes any guild nobody points to
 	for realmKey, units in pairs(BagSyncDB) do
 		if type(units) == "table" and not hasMark(realmKey, "§") then
 			for unitKey, unitData in pairs(units) do
-				if type(unitData) == "table" and unitData.guildrealm == legacyRealm and not hasMark(unitKey, "©") then
-					unitData.guildrealm = realm
+				if type(unitData) == "table" and unitData.guildrealm == fromRealm and not hasMark(unitKey, "©") then
+					unitData.guildrealm = toRealm
 				end
 			end
 		end
@@ -371,11 +378,11 @@ function Data:MigrateLegacyRealm(realm)
 	--guild blacklist entries are keyed by guild..realm
 	local blacklist = BSYC.db.blacklist
 	if blacklist then
-		local legacyLen = #legacyRealm
+		local fromLen = #fromRealm
 		local renamed = {}
 		for key, value in pairs(blacklist) do
-			if type(key) == "string" and hasMark(key, "©") and key:sub(-legacyLen) == legacyRealm then
-				renamed[key:sub(1, -legacyLen - 1)..realm] = value
+			if type(key) == "string" and hasMark(key, "©") and key:sub(-fromLen) == fromRealm then
+				renamed[key:sub(1, -fromLen - 1)..toRealm] = value
 				blacklist[key] = nil
 			end
 		end
@@ -383,8 +390,108 @@ function Data:MigrateLegacyRealm(realm)
 			blacklist[key] = value
 		end
 	end
+end
 
+--older versions saved some realms with a bad space in them ("Realm 5 PvE" as "Realm 5 Pv E"), move that data back to the real realm
+function Data:MigrateLegacyRealm(realm)
+	local legacyRealm = Unit:GetLegacyRealmName(realm)
+	if not legacyRealm or legacyRealm == realm then return end
+	if type(BagSyncDB[legacyRealm]) ~= "table" then return end
+
+	MergeRealm(legacyRealm, realm)
 	Debug(BSYC_DL.INFO, "MigrateLegacyRealm", legacyRealm, "->", realm)
+end
+
+--the server part of a GUID can change on Forever, the last part is the character itself
+local function GetGUIDCharacterID(guid)
+	return type(guid) == "string" and guid:match("%-(%x+)$") or nil
+end
+
+--Forever names are unique for the whole region, so the same full name in another ruleset is the same character.
+--That covers a Hardcore character that died and moved to another ruleset even if its GUID changed.
+--Older versions may have saved just the first name, that one also needs the character part of the GUID to match.
+local function IsSameCharacter(unitKey, unitData, name, guid)
+	if unitData.guid == guid or unitKey == name then return true end
+	local characterID = GetGUIDCharacterID(guid)
+	if not characterID or GetGUIDCharacterID(unitData.guid) ~= characterID then return false end
+	return unitKey == name:match("^(%S+)")
+end
+
+--WoW Forever characters used to be saved under the server they were on, now they are saved under their ruleset.
+--Servers that end with the ruleset are moved over whole.  The current character (and its guild) is always found by GUID and name,
+--that covers characters saved with an empty realm (GetRealmName() is empty on Forever since the 1.60.1 hotfix)
+--and Hardcore characters that moved to another ruleset.
+function Data:MigrateForeverRealms(realm, name, guid)
+	if not Unit:IsForeverRealm(realm) then return end
+
+	local servers = {}
+	for server, units in pairs(BagSyncDB) do
+		if type(units) == "table" and not hasMark(server, "§") then
+			local rulesetRealm = Unit:GetForeverRealmFromServer(server)
+			if rulesetRealm then
+				servers[server] = rulesetRealm
+			end
+		end
+	end
+	for server, rulesetRealm in pairs(servers) do
+		MergeRealm(server, rulesetRealm)
+		Debug(BSYC_DL.INFO, "MigrateForeverRealms", server, "->", rulesetRealm)
+	end
+
+	if not name or not guid then return end
+
+	--find every copy of the current character saved under another realm
+	local found = {}
+	for oldRealm, units in pairs(BagSyncDB) do
+		if oldRealm ~= realm and type(units) == "table" and not hasMark(oldRealm, "§") then
+			for unitKey, unitData in pairs(units) do
+				if type(unitData) == "table" and not hasMark(unitKey, "©") and IsSameCharacter(unitKey, unitData, name, guid) then
+					found[#found + 1] = { realm = oldRealm, key = unitKey, data = unitData }
+				end
+			end
+		end
+	end
+	if #found == 0 then return end
+
+	local realmDB = BagSyncDB[realm] or {}
+	BagSyncDB[realm] = realmDB
+
+	for i = 1, #found do
+		local oldRealm, unitKey, unitData = found[i].realm, found[i].key, found[i].data
+		local units = BagSyncDB[oldRealm]
+		units[unitKey] = nil
+
+		--the first copy is moved over, any other copy is old data that would only count the same items twice
+		if realmDB[name] == nil then
+			realmDB[name] = unitData
+
+			--bring the guild along, unless other characters left behind are still in it (a Hardcore character
+			--that died and moved to another ruleset leaves its Hardcore guild behind)
+			local guild = unitData.guild
+			if guild and unitData.guildrealm == oldRealm then
+				local stillUsed = false
+				for _, otherData in pairs(units) do
+					if type(otherData) == "table" and otherData.guild == guild and otherData.guildrealm == oldRealm then
+						stillUsed = true
+						break
+					end
+				end
+				if not stillUsed and type(units[guild]) == "table" and realmDB[guild] == nil then
+					realmDB[guild] = units[guild]
+					units[guild] = nil
+				end
+				unitData.guildrealm = realm
+			end
+			Debug(BSYC_DL.INFO, "MigrateForeverRealms", oldRealm, unitKey, "->", realm, name)
+		else
+			Debug(BSYC_DL.INFO, "MigrateForeverRealms", "RemoveDuplicate", oldRealm, unitKey)
+		end
+
+		if next(units) == nil then
+			BagSyncDB[oldRealm] = nil
+		end
+	end
+	self:ResetTooltipCache()
 end
 
 function Data:ShowInfoWindow()
@@ -539,21 +646,31 @@ function Data:FixDB()
 		options.sortTooltipByTotals = nil
 		options.sortByCustomOrder = nil
 		options.showGuildCurrentCharacter = nil
+		--items are always counted by itemID now, the unique item totals option is deprecated
+		options.enableShowUniqueItemsTotals = nil
 	end
 
 	-- repair entries that were saved as raw hyperlinks instead of itemIDs.
 	-- Mythic Keystones use the |Hkeystone: link type, so before they were handled they went into
 	-- the DB as the entire hyperlink and could never be resolved, searched or tallied.
+	-- Older versions also saved items with bonusIDs on the itemID (12345::::::::::::2:1:2), those go back to just the itemID
+	-- and the bonusIDs are moved to the bonus= option for that item.
 	do
-		local repaired, dropped = 0, 0
+		local repaired, dropped, stripped = 0, 0, 0
+
+		local function NeedsFix(entry)
+			if type(entry) ~= "string" then return false end
+			if entry:find("|H", 1, true) then return true end
+			--a colon before the first ; means the itemID still has bonusIDs on it
+			return entry:find("^[^;]*:") ~= nil
+		end
 
 		local function FixList(list)
 			if type(list) ~= "table" then return end
 
 			local dirty = false
 			for i = 1, #list do
-				local entry = list[i]
-				if type(entry) == "string" and entry:find("|H", 1, true) then
+				if NeedsFix(list[i]) then
 					dirty = true
 					break
 				end
@@ -568,6 +685,21 @@ function Data:FixDB()
 					if newEntry and not tostring(newEntry):find("|H", 1, true) then
 						fixed[#fixed + 1] = newEntry
 						repaired = repaired + 1
+					else
+						dropped = dropped + 1
+					end
+				elseif NeedsFix(entry) then
+					--keep the count and any options, only the itemID part changes
+					local linkPart = entry:match("^[^;]*")
+					local shortID = BSYC:GetShortItemID(linkPart)
+					if shortID then
+						local newEntry = shortID .. entry:sub(#linkPart + 1)
+						local bonusIDs = BSYC:GetItemBonusIDs("item:" .. linkPart)
+						if bonusIDs then
+							newEntry = BSYC:EncodeOpts({bonus=bonusIDs}, newEntry) or newEntry
+						end
+						fixed[#fixed + 1] = newEntry
+						stripped = stripped + 1
 					else
 						dropped = dropped + 1
 					end
@@ -610,8 +742,13 @@ function Data:FixDB()
 			end
 		end
 
-		if repaired > 0 or dropped > 0 then
-			Debug(BSYC_DL.INFO, "FixDB-RepairLinks", repaired, dropped)
+		local warbandDB = BagSyncDB["warband§"]
+		if type(warbandDB) == "table" then
+			FixBags(warbandDB.tabs)
+		end
+
+		if repaired > 0 or dropped > 0 or stripped > 0 then
+			Debug(BSYC_DL.INFO, "FixDB-RepairLinks", repaired, dropped, stripped)
 		end
 	end
 
@@ -1215,6 +1352,12 @@ function Data:PopulateItemCache(mode)
 		end
 	end
 
+	--the warband bank isn't part of IterateUnits, it uses tabs the same way guilds do
+	local warbandDB = BagSyncDB["warband§"]
+	if warbandDB then
+		CacheCheck({ data = warbandDB }, "guild")
+	end
+
 	if #queue < 1 then return end
 
 	local throttle = GetThrottleConfig(Data:GetCacheThrottle())
@@ -1353,6 +1496,38 @@ function Data:CheckExpiredAuctions()
 			auction.bag = slotItems
 			auction.count = slotCount
 		end
+	end
+end
+
+--mail gets returned or deleted once it expires, so drop it from characters that haven't checked their mailbox since
+function Data:CheckExpiredMail()
+	Debug(BSYC_DL.INFO, "CheckExpiredMail", BSYC.tracking.mailbox)
+	if not BSYC.tracking.mailbox then return end
+	local now = time()
+	local removed = 0
+
+	for unitObj in self:IterateUnits(true) do
+		local mailbox = not unitObj.isGuild and unitObj.data.mailbox
+		if type(mailbox) == "table" and #mailbox > 0 then
+			local keep = {}
+			for i = 1, #mailbox do
+				local entry = mailbox[i]
+				local _, _, qOpts = BSYC:Split(entry)
+				local expires = qOpts and tonumber(qOpts.mailexp)
+				if not expires or expires > now then
+					keep[#keep + 1] = entry
+				end
+			end
+			if #keep ~= #mailbox then
+				removed = removed + (#mailbox - #keep)
+				unitObj.data.mailbox = keep
+			end
+		end
+	end
+
+	if removed > 0 then
+		self:ResetTooltipCache()
+		Debug(BSYC_DL.INFO, "CheckExpiredMail", "removed", removed)
 	end
 end
 

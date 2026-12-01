@@ -472,7 +472,7 @@ local function ParseItemData(data, compiled, checkList, atUserLoc)
 	for i = 1, #data do
 		if data[i] then
 			local link = BSYC:Split(data[i], true)
-			if BSYC.options.enableShowUniqueItemsTotals and link then
+			if link then
 				link = BSYC:GetShortItemID(link)
 			end
 

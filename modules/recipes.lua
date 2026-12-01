@@ -25,7 +25,6 @@ local select = _G.select
 local GetItemInfo = BSYC.API.GetItemInfo
 local table_insert = _G.table.insert
 local table_sort = _G.table.sort
-local string_match = _G.string.match
 local strsplit = _G.strsplit
 
 -----------------------
@@ -41,10 +40,10 @@ local function GetRecipeLink(recipeID, isClassic, linkType)
 		if linkType == "enchant" then
 			return format("enchant:%d", numID)
 		elseif linkType == "item" then
-			return select(2, _G.GetItemInfo(numID))
+			return select(2, GetItemInfo(numID))
 		else
 			-- Legacy format: try item first, fall back to enchant
-			local itemLink = select(2, _G.GetItemInfo(numID))
+			local itemLink = select(2, GetItemInfo(numID))
 			if itemLink then
 				return itemLink
 			end
@@ -60,12 +59,9 @@ local function GetRecipeLink(recipeID, isClassic, linkType)
 			end
 		end
 		-- Fallback: build a proper hyperlink if spell data is available
-		local spellInfoFn = (BSYC.API and BSYC.API.GetSpellInfo) or (C_Spell and C_Spell.GetSpellInfo) or _G.GetSpellInfo
-		if spellInfoFn then
-			local spellName = spellInfoFn(numID)
-			if spellName then
-				return format("|cffffffff|Hspell:%d|h[%s]|h|r", numID, spellName)
-			end
+		local spellName = BSYC:GetSpellNameIcon(numID)
+		if spellName then
+			return format("|cffffffff|Hspell:%d|h[%s]|h|r", numID, spellName)
 		end
 		return nil
 	end
@@ -94,58 +90,6 @@ local function GetRecipeTooltipLink(recipeID, isClassic, linkType)
 		-- Retail: use spell hyperlink
 		return format("spell:%d", numID)
 	end
-end
-
--- Parse Classic recipe data to get display name and icon
-local function ParseClassicRecipeInfo(recipeStr, getSpellInfo)
-	local numericID, typeStr = string_match(recipeStr, "^(%d+):(%w+)$")
-	local recipeID = numericID and tonumber(numericID) or tonumber(recipeStr)
-	local linkType = typeStr
-	local iconTexture = "Interface\\Icons\\INV_Misc_QuestionMark"
-	local recipeName
-
-	if linkType == "enchant" then
-		-- Enchanting uses spell IDs
-		if getSpellInfo then
-			local sName, _, sIcon = getSpellInfo(recipeID)
-			if sName then
-				recipeName = sName
-				iconTexture = sIcon or iconTexture
-			end
-		end
-	else
-		-- Item-based profession
-		local itemName, _, _, _, _, _, _, _, _, itemIcon = GetItemInfo(recipeID)
-		if itemName then
-			recipeName = itemName
-			iconTexture = itemIcon or iconTexture
-		end
-	end
-
-	return recipeID, recipeName, iconTexture, linkType
-end
-
--- Parse Retail recipe data to get display name and icon
-local function ParseRetailRecipeInfo(recipeStr, getSpellInfo, getRecipeInfo)
-	local recipeID = tonumber(recipeStr)
-	local iconTexture = "Interface\\Icons\\INV_Misc_QuestionMark"
-	local recipeName
-
-	local recipe_info = getRecipeInfo and getRecipeInfo(recipeID) or nil
-	local gName, _, gIcon
-	if getSpellInfo then
-		gName, _, gIcon = getSpellInfo(recipeID)
-	end
-
-	if recipe_info and recipe_info.name then
-		recipeName = recipe_info.name
-		iconTexture = recipe_info.icon
-	elseif gName then
-		recipeName = gName
-		iconTexture = gIcon
-	end
-
-	return recipeID, recipeName, iconTexture
 end
 
 -- Get recipe display info with fallback
@@ -181,7 +125,7 @@ local function AddRecipeDataEntry(recipesList, recipeData)
 end
 
 -- Process a single recipe category
-local function ProcessRecipeCategory(category, tierID, isClassicData, getSpellInfo, getRecipeInfo, recipeData)
+local function ProcessRecipeCategory(category, tierID, isClassicData, recipeData)
 	if not category.recipes or category.recipes == "" then
 		-- No recipes but tier is learned - add as header-only entry
 		table_insert(recipeData, {
@@ -201,13 +145,7 @@ local function ProcessRecipeCategory(category, tierID, isClassicData, getSpellIn
 		local recipeStr = recipeList[idx]
 		if recipeStr and recipeStr ~= "" then
 
-			local recipeID, recipeName, iconTexture, linkType
-
-			if isClassicData then
-				recipeID, recipeName, iconTexture, linkType = ParseClassicRecipeInfo(recipeStr, getSpellInfo)
-			else
-				recipeID, recipeName, iconTexture = ParseRetailRecipeInfo(recipeStr, getSpellInfo, getRecipeInfo)
-			end
+			local recipeID, recipeName, iconTexture, linkType = BSYC:GetRecipeDisplay(recipeStr, isClassicData)
 
 			recipeName = GetRecipeDisplayInfo(recipeID, recipeName)
 
@@ -284,13 +222,11 @@ function Recipes:CreateList(data)
 	Recipes.recipesList = {}
 	Recipes.frame.infoText:SetText(data.colorized.." | "..data.skillData.name)
 
-	local getSpellInfo = BSYC.API and BSYC.API.GetSpellInfo
-	local getRecipeInfo = BSYC.API and BSYC.API.GetRecipeInfo
 	local isClassicData = data.skillData.isClassic
 	local recipeData = {}
 
 	for tierID, category in pairs(data.skillData.categories) do
-		ProcessRecipeCategory(category, tierID, isClassicData, getSpellInfo, getRecipeInfo, recipeData)
+		ProcessRecipeCategory(category, tierID, isClassicData, recipeData)
 	end
 
 	if #recipeData == 0 then return end

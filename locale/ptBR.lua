@@ -227,14 +227,6 @@ L.SortTooltipByTotals = "Ordenar por totais e não alfabeticamente."
 L.SortByCustomSortOrder = "Ordenar por ordem de ordenação personalizada."
 L.CustomSortInfo = "Lista utiliza uma ordem ascendente (1,2,3)"
 L.CustomSortInfoWarn = "Use apenas números! Exemplos: (-1,0,3,4,37,99,-45)|r"
-L.DisplayShowUniqueItemsTotals = "Ativar esta opção permitirá adicionar itens únicos para a contagem total de itens, independentemente das estatísticas de itens. |cFF99CC33(Recomendado) |r."
-L.DisplayShowUniqueItemsTotals_2 = [[
-Alguns itens como |cffff7d0a[Legendaries]|r podem compartilhar o mesmo nome, mas têm estatísticas diferentes. Como esses itens são tratados independentemente um do outro, eles às vezes não são contados para a contagem total de itens. Se activar esta opção irá ignorar completamente as estatísticas de itens únicas e tratá- las da mesma forma, desde que partilhem o mesmo nome do item.
-
-A desactivação desta opção irá mostrar as contagens do item independentemente, uma vez que as estatísticas do item serão tomadas em consideração. Os totais de itens só serão exibidos para cada caractere que compartilhe o mesmo item único com as mesmas estatísticas exatas. |cFFDF2B2B(Não Recomendado) |r
-]]
-L.DisplayShowUniqueItemsTotalsTitle = "Mostrar os Totais Únicos de Itens"
-L.DisplayShowUniqueItemsEnableText = "Habilitar totais de itens únicos."
 L.ColorPrimary = "Cor principal da dica do BagSync."
 L.ColorSecondary = "Cor de dica secundária do BagSync."
 L.ColorTotal = "Cor da dica do BagSync [Total]."

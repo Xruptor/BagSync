@@ -227,14 +227,6 @@ L.SortTooltipByTotals = "Ordina per totali e non alfabeticamente."
 L.SortByCustomSortOrder = "Ordina per ordine personalizzato."
 L.CustomSortInfo = "Elenco utilizza un ordine crescente (1,2,3)"
 L.CustomSortInfoWarn = "|cFF99CC33NOTE: Utilizzare solo i numeri! Esempi: (-1,0,3,4,37,99,-45)|r"
-L.DisplayShowUniqueItemsTotals = "Attivare questa opzione permetterà di aggiungere elementi unici al conteggio totale dell'elemento, indipendentemente dalle statistiche dell'elemento. |cFF99CC33(Consigliato)|r."
-L.DisplayShowUniqueItemsTotals_2 = [[
-Alcuni elementi come |cffff7d0a[Legendaries]|r possono condividere lo stesso nome ma hanno statistiche diverse. Poiché questi elementi sono trattati indipendentemente l'uno dall'altro, a volte non sono contati verso il conteggio totale dell'oggetto. Abilitare questa opzione sarà completamente ignorare le statistiche dell'elemento unico e trattarli tutti uguali, fino a quando condividono lo stesso nome dell'elemento.
-
-Disabilitare questa opzione visualizzerà i conti dell'elemento in modo indipendente come le statistiche dell'oggetto saranno prese in considerazione. I totali dell'oggetto saranno visualizzati solo per ogni personaggio che condividono lo stesso elemento unico con le stesse statistiche. |cFFDF2B2B (non consigliato)|r
-]]
-L.DisplayShowUniqueItemsTotalsTitle = "Mostra unico articolo Tooltip Totals"
-L.DisplayShowUniqueItemsEnableText = "Abilitare i totali dell'oggetto unico."
 L.ColorPrimary = "Primario BagSync tooltip colore."
 L.ColorSecondary = "Secondario BagSync tooltip colore."
 L.ColorTotal = "BagSync [Totale] colore punta utensile."

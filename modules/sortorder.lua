@@ -68,15 +68,20 @@ local function BuildUnitDataList()
 end
 
 -- Sort comparison function
+--units that already have a sort index come first, new units after them by realm and name.
+--mixing the two checks without that made the order inconsistent, which table.sort can error on.
 local function CompareUnitData(a, b)
-	if a.unitObj.data.SortIndex and b.unitObj.data.SortIndex then
-		return a.unitObj.data.SortIndex < b.unitObj.data.SortIndex
+	local indexA, indexB = a.unitObj.data.SortIndex, b.unitObj.data.SortIndex
+	if indexA and indexB then
+		if indexA ~= indexB then return indexA < indexB end
+	elseif indexA or indexB then
+		return indexA ~= nil
 	end
 
 	if a.unitObj.realm == b.unitObj.realm then
-		return a.unitObj.name < b.unitObj.name
+		return (a.unitObj.name or "") < (b.unitObj.name or "")
 	end
-	return a.unitObj.realm < b.unitObj.realm
+	return (a.unitObj.realm or "") < (b.unitObj.realm or "")
 end
 
 -- Add missing SortIndex values to units

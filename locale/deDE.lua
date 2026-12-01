@@ -229,14 +229,6 @@ L.SortTooltipByTotals = "Sortiere die BagSync Tooltips nach Summen und nicht alp
 L.SortByCustomSortOrder = "Sortieren nach benutzerdefinierter Sortierreihenfolge."
 L.CustomSortInfo = "Liste verwendet eine aufsteigende Reihenfolge (1,2,3)"
 L.CustomSortInfoWarn = "|cFF99CC33NOTE: Nur Zahlen benutzen! (-1,0,3,4)|r"
-L.DisplayShowUniqueItemsTotals = "Wenn Du diese Option aktivierst, können einzigartige Gegenstände zur Gesamtzahl der Gegenstände hinzugefügt werden, unabhängig von den Gegenstandsstatistiken. |cFF99CC33(Empfohlen)|r."
-L.DisplayShowUniqueItemsTotals_2 = [[
-Bestimmte Gegenstände wie |cffff7d0a[Legendäre]|r können den gleichen Namen haben, aber unterschiedliche Werte haben. Da diese Artikel unabhängig voneinander behandelt werden, werden sie manchmal nicht auf die Gesamtanzahl der Artikel angerechnet. Wenn Sie diese Option aktivieren, werden die einzigartigen Gegenstandsstatistiken vollständig ignoriert und alle gleich behandelt, solange sie denselben Gegenstandsnamen haben.
-
-Wenn Du diese Option deaktivierst, werden die Artikelanzahlen unabhängig angezeigt, da die Artikelstatistiken berücksichtigt werden. Gegenstandssummen werden nur für jeden Charakter angezeigt, der denselben einzigartigen Gegenstand mit exakt denselben Werten hat. |cFFDF2B2B(Nicht empfohlen)|r
-]]
-L.DisplayShowUniqueItemsTotalsTitle = "QuickInfo Gesamtsummen für einzigartige Gegenstände anzeigen"
-L.DisplayShowUniqueItemsEnableText = "Aktiviere einzigartige Gegenstandsummen"
 L.ColorPrimary = "Primäre BagSync Tooltipfarbe"
 L.ColorSecondary = "Sekundäre BagSync Tooltipfarbe"
 L.ColorTotal = "BagSync [Total] Tooltipfarbe"

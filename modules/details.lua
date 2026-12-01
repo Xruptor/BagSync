@@ -26,6 +26,25 @@ local BattlePetToolTip_Show = BattlePetToolTip_Show
 local BreakUpLargeNumbers = BreakUpLargeNumbers
 local strsplit = strsplit
 local GetItemQualityColor = BSYC.API.GetItemQualityColor
+local GetDetailedItemLevelInfo = BSYC.API.GetDetailedItemLevelInfo
+local IsEquippableItem = BSYC.API.IsEquippableItem
+local GetItemInfo = BSYC.API.GetItemInfo
+--Blizzard's own localized "iLvl", our locale is only used if a client doesn't have it
+local ITEM_LEVEL_LABEL = (_G.ITEM_LEVEL_ABBR and _G.ITEM_LEVEL_ABBR..":") or L.DetailsItemLevel
+
+--the item name with the random suffix in it, minus the base item name ("of the Monkey")
+local function GetSuffixName(itemID, variantLink)
+	if not GetItemInfo then return end
+	local baseName = GetItemInfo(tonumber(itemID) or itemID)
+	local _, fullLink = GetItemInfo(variantLink)
+	local fullName = fullLink and fullLink:match("%[(.-)%]")
+	if not baseName or not fullName or fullName == baseName then return end
+	if fullName:sub(1, #baseName) == baseName then
+		local suffixName = fullName:sub(#baseName + 1):gsub("^%s+", "")
+		if suffixName ~= "" then return suffixName end
+	end
+	return fullName
+end
 local LEVEL = LEVEL
 local STANDARD_TEXT_FONT = STANDARD_TEXT_FONT
 
@@ -51,11 +70,11 @@ local function comma_value(n)
 end
 
 -- Module-level parseItems function (not recreated on each call)
-local function parseItems(data, tab, equipped, usrData, unitObj, target, itemID, colorized, options)
+local function parseItems(data, tab, equipped, usrData, unitObj, target, itemID, colorized)
 	for i = 1, #data do
 		if data[i] then
 			local link, count, qOpts = BSYC:Split(data[i])
-			if options.enableShowUniqueItemsTotals and link then
+			if link then
 				link = BSYC:GetShortItemID(link)
 			end
 			if link and link == itemID then
@@ -71,6 +90,7 @@ local function parseItems(data, tab, equipped, usrData, unitObj, target, itemID,
 					count = count or 1,
 					qOpts = qOpts,
 					speciesID = BSYC:FakeIDToSpeciesID(link),
+					variantLink = qOpts and (qOpts.bonus or qOpts.suffix) and BSYC:GetVariantItemLink(link, qOpts.bonus, qOpts.suffix),
 				})
 			end
 		end
@@ -78,9 +98,9 @@ local function parseItems(data, tab, equipped, usrData, unitObj, target, itemID,
 end
 
 -- tabbed storage (guild/warband)
-local function ProcessTabularData(unitObj, usrData, target, itemID, colorized, options)
+local function ProcessTabularData(unitObj, usrData, target, itemID, colorized)
 	for tabID, tabData in pairs(unitObj.data.tabs or {}) do
-		parseItems(tabData, tabID, false, usrData, unitObj, target, itemID, colorized, options)
+		parseItems(tabData, tabID, false, usrData, unitObj, target, itemID, colorized)
 	end
 end
 
@@ -137,105 +157,98 @@ function Details:ShowItem(itemID, text)
 	Details.scrollFrame.scrollBar:SetValue(0)
 end
 
-function Details:CheckItems(usrData, unitObj, target, itemID, colorized, tracking, options)
+function Details:CheckItems(usrData, unitObj, target, itemID, colorized, tracking)
 	if not unitObj or not target then return end
 
 	if unitObj.data[target] and tracking[target] then
 		if target == "bag" or target == "bank" or target == "reagents" then
 			for bagID, bagData in pairs(unitObj.data[target] or {}) do
-				parseItems(bagData, bagID, false, usrData, unitObj, target, itemID, colorized, options)
+				parseItems(bagData, bagID, false, usrData, unitObj, target, itemID, colorized)
 			end
 			--do equipbags
 			if (target == "bag" or target == "bank") and unitObj.data.equipbags then
-				parseItems(unitObj.data.equipbags[target] or {}, nil, true, usrData, unitObj, target, itemID, colorized, options)
+				parseItems(unitObj.data.equipbags[target] or {}, nil, true, usrData, unitObj, target, itemID, colorized)
 			end
 		elseif target == "auction" then
-			parseItems((unitObj.data[target] and unitObj.data[target].bag) or {}, nil, false, usrData, unitObj, target, itemID, colorized, options)
+			parseItems((unitObj.data[target] and unitObj.data[target].bag) or {}, nil, false, usrData, unitObj, target, itemID, colorized)
 		elseif target == "equip" or target == "void" or target == "mailbox" then
-			parseItems(unitObj.data[target] or {}, nil, false, usrData, unitObj, target, itemID, colorized, options)
+			parseItems(unitObj.data[target] or {}, nil, false, usrData, unitObj, target, itemID, colorized)
 		end
 	end
 
 	if target == "guild" and tracking.guild then
-		ProcessTabularData(unitObj, usrData, "guild", itemID, colorized, options)
+		ProcessTabularData(unitObj, usrData, "guild", itemID, colorized)
 	end
 	if target == "warband" and tracking.warband then
-		ProcessTabularData(unitObj, usrData, "warband", itemID, colorized, options)
+		ProcessTabularData(unitObj, usrData, "warband", itemID, colorized)
 	end
 end
 
--- Sort key helper for cleaner comparison
-local function CreateSortKey(entry)
-	return string.format("%s\0%s\0%s\0%s\0%s",
-		entry.realm or "",
-		entry.name or "",
-		entry.target or "",
-		tostring(entry.tab or ""),
-		entry.slot or ""
-	)
+--numbers sort as numbers (slot 2 before slot 10), anything else (equipped "E") after them
+local function CompareMixed(a, b)
+	local numA, numB = tonumber(a), tonumber(b)
+	if numA and numB then return numA < numB end
+	if numA or numB then return numA ~= nil end
+	return tostring(a or "") < tostring(b or "")
+end
+
+--sort order: Realm -> Player -> target type -> tab (if exists) -> slot/index
+local function SortDetails(a, b)
+	if a.realm ~= b.realm then return (a.realm or "") < (b.realm or "") end
+	if a.name ~= b.name then return (a.name or "") < (b.name or "") end
+	if a.target ~= b.target then return (a.target or "") < (b.target or "") end
+	if a.tab ~= b.tab then return CompareMixed(a.tab, b.tab) end
+	if a.slot ~= b.slot then return CompareMixed(a.slot, b.slot) end
+	return false
 end
 
 function Details:CreateList(itemID)
 	Details.items = {}
 
 	local usrData = {}
-	local options = BSYC.options or {}
 	local tracking = BSYC.tracking or {}
 	local colors = BSYC.colors or {}
 	local allowList = BSYC.DEFAULT_ALLOW_LIST
-	if options.enableShowUniqueItemsTotals then
-		itemID = BSYC:GetShortItemID(itemID)
-	end
+	itemID = BSYC:GetShortItemID(itemID)
 
+	--the unit name is only colorized for units that actually have the item
 	for unitObj in Data:IterateUnits(true) do
-		local colorized = Tooltip:ColorizeUnit(unitObj, true)
 		if not unitObj.isGuild then
 			for k, _ in pairs(allowList) do
-				Details:CheckItems(usrData, unitObj, k, itemID, colorized, tracking, options)
+				Details:CheckItems(usrData, unitObj, k, itemID, nil, tracking)
 			end
 		else
-			Details:CheckItems(usrData, unitObj, "guild", itemID, colorized, tracking, options)
+			Details:CheckItems(usrData, unitObj, "guild", itemID, nil, tracking)
 		end
 	end
 
 	local warbandObj = Data:GetWarbandBankObj()
 	if warbandObj and allowList.warband then
 		local colorized = Tooltip:HexColor(colors.warband, L.TooltipIcon_warband.." "..L.Tooltip_warband)
-		Details:CheckItems(usrData, warbandObj, "warband", itemID, colorized, tracking, options)
+		Details:CheckItems(usrData, warbandObj, "warband", itemID, colorized, tracking)
 	end
 
 	if #usrData > 0 then
-		--sort order: Realm -> Player -> target type -> tab (if exists) -> slot/index
-		table.sort(usrData, function(a, b)
-			local keyA = CreateSortKey(a)
-			local keyB = CreateSortKey(b)
-			return keyA < keyB
-		end)
+		table.sort(usrData, SortDetails)
 
+		local colorCache = {}
 		local lastHeader = ""
 		for i = 1, #usrData do
-			if lastHeader ~= usrData[i].realm then
+			local entry = usrData[i]
+			if lastHeader ~= entry.realm then
 				--add header
 				table.insert(Details.items, {
-					realm = usrData[i].realm,
+					realm = entry.realm,
 					isHeader = true,
 				})
-				lastHeader = usrData[i].realm
+				lastHeader = entry.realm
 			end
-			--add units
-			table.insert(Details.items, {
-				unitObj = usrData[i].unitObj,
-				name = usrData[i].name,
-				realm = usrData[i].realm,
-				colorized = usrData[i].colorized,
-				tab = usrData[i].tab,
-				slot = usrData[i].slot,
-				target = usrData[i].target,
-				link = usrData[i].link,
-				count = usrData[i].count,
-				qOpts = usrData[i].qOpts,
-				speciesID = usrData[i].speciesID,
-			})
+			if not entry.colorized then
+				local unitObj = entry.unitObj
+				colorCache[unitObj] = colorCache[unitObj] or Tooltip:ColorizeUnit(unitObj, true)
+				entry.colorized = colorCache[unitObj]
+			end
+			table.insert(Details.items, entry)
 		end
 	end
 end
@@ -265,6 +278,24 @@ local function BuildItemInfoText(item, options, colors)
 
 		if tonumber(level) and tonumber(level) > 0 then
 			info = info.." |c"..hex..LEVEL..":|r "..level
+		end
+	end
+
+	--show what makes this copy different from the others with the same itemID
+	if item.variantLink then
+		--bonusIDs (Retail) change the item level
+		if item.qOpts.bonus and GetDetailedItemLevelInfo and (not IsEquippableItem or IsEquippableItem(item.variantLink)) then
+			local itemLevel = GetDetailedItemLevelInfo(item.variantLink)
+			if itemLevel and itemLevel > 0 then
+				info = info.." "..Tooltip:HexColor(colors.second, ITEM_LEVEL_LABEL.." "..itemLevel)
+			end
+		end
+		--a random suffix (Classic) changes the name, "of the Monkey"
+		if item.qOpts.suffix then
+			local suffixName = GetSuffixName(item.link, item.variantLink)
+			if suffixName then
+				info = info.." "..Tooltip:HexColor(colors.second, suffixName)
+			end
 		end
 	end
 
@@ -363,8 +394,15 @@ function Details:Item_OnEnter(btn)
 		return
 	end
 	if BattlePetTooltip then BattlePetTooltip:Hide() end
+	--show the exact item so its stats can be compared with the other items that share the same itemID
+	if not btn.isHeader and btn.data and btn.data.variantLink then
+		GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
+		GameTooltip:SetHyperlink(btn.data.variantLink)
+		GameTooltip:Show()
+	end
 end
 
 function Details:Item_OnLeave()
 	if BattlePetTooltip then BattlePetTooltip:Hide() end
+	GameTooltip:Hide()
 end

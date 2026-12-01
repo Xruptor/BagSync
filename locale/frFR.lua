@@ -231,14 +231,6 @@ L.SortTooltipByTotals = "Trier par total et non par ordre alphabétique."
 L.SortByCustomSortOrder = "Trier par ordre personnalisé."
 L.CustomSortInfo = "La liste utilise un ordre croissant (1,2,3)"
 L.CustomSortInfoWarn = "|cFF99CC33NOTE: N'utilisez que des chiffres ! (-1,0,3,4)|r"
-L.DisplayShowUniqueItemsTotals = "Si vous activez cette option, les objets uniques seront ajoutés au nombre total d'objets, quelles que soient leurs statistiques. |cFF99CC33(Recommandé)|r."
-L.DisplayShowUniqueItemsTotals_2 = [[
-Certains objets comme les |cffff7d0a[Légendaires]|r peuvent porter le même nom mais avoir des statistiques différentes. Comme ces objets sont traités indépendamment les uns des autres, ils ne sont parfois pas comptabilisés dans le nombre total d'objets. L'activation de cette option permet de ne pas tenir compte des statistiques uniques des objets et de les traiter tous de la même manière, tant qu'ils portent le même nom.
-
-Si vous désactivez cette option, le nombre d'objets s'affichera indépendamment, car les statistiques des objets seront prises en compte. Les totaux des objets ne s'afficheront que pour chaque personnage qui partage le même objet unique avec exactement les mêmes statistiques. |cFFDF2B2B(Not Recommended)|r
-]]
-L.DisplayShowUniqueItemsTotalsTitle = "Afficher les totaux des objets uniques"
-L.DisplayShowUniqueItemsEnableText = "Activer les totaux des objets uniques."
 L.ColorPrimary = "Couleur primaire de l'infobulle de BagSync."
 L.ColorSecondary = "Couleur secondaire de l'infobulle de BagSync."
 L.ColorTotal = "Couleur de l'infobulle de [Total] de BagSync."

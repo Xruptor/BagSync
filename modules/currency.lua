@@ -94,10 +94,18 @@ function Currency:BuildExpansionIndex()
 end
 
 -- Create a currency entry table for sorting
-function Currency:CreateCurrencyEntry(k, v, expansionList, sortByExpansion)
+function Currency:CreateCurrencyEntry(k, v, expansionList, sortByExpansion, headerCache)
 	local header = v.header or L.Currency
-	local sortHeader = self:DoSortFilters(header)
-	local sortIndex = sortHeader and sortByExpansion and expansionList[sortHeader] or -100
+	local sortIndex = -100
+	--many currencies share a header, so only clean up each header name once
+	if sortByExpansion then
+		local sortHeader = headerCache and headerCache[header]
+		if sortHeader == nil then
+			sortHeader = self:DoSortFilters(header) or false
+			if headerCache then headerCache[header] = sortHeader end
+		end
+		sortIndex = sortHeader and expansionList[sortHeader] or -100
+	end
 
 	return {
 		header = header,
@@ -144,8 +152,9 @@ function Currency:CreateList()
 	Currency.currencies = {}
 	local usrData = {}
 	local tempList = {}
-	local expansionList = self:BuildExpansionIndex()
 	local sortByExpansion = BSYC.options.sortCurrencyByExpansion
+	local expansionList = sortByExpansion and self:BuildExpansionIndex() or {}
+	local headerCache = {}
 
 	for unitObj in Data:IterateUnits() do
 		if not unitObj.isGuild and unitObj.data.currency then
@@ -153,7 +162,7 @@ function Currency:CreateList()
 				-- Skip currencies with zero or negative counts
 				if v.count and v.count > 0 then
 					if not tempList[k] then
-						table_insert(usrData, self:CreateCurrencyEntry(k, v, expansionList, sortByExpansion))
+						table_insert(usrData, self:CreateCurrencyEntry(k, v, expansionList, sortByExpansion, headerCache))
 						tempList[k] = true
 					end
 				end

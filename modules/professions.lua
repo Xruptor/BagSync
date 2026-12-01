@@ -21,9 +21,7 @@ local HybridScrollFrame_Update = _G.HybridScrollFrame_Update
 local GameTooltip = _G.GameTooltip
 local PLAYER = _G.PLAYER
 local STANDARD_TEXT_FONT = _G.STANDARD_TEXT_FONT
-local strsplit = _G.strsplit
 local strlower = _G.strlower
-local string_match = _G.string.match
 local table_insert = _G.table.insert
 local table_sort = _G.table.sort
 local format = _G.format
@@ -43,13 +41,15 @@ local BUTTON_HEIGHT = 22 -- fallback, must match BagSyncListSimpleItemTemplate y
 --------------
 
 -- Create sort key to flatten nested comparison
-local function CreateSortKey(entry)
-	return string.format("%s_%09d_%s_%s",
-		entry.skillData.name,
-		entry.sortIndex,
-		entry.unitObj.realm,
-		entry.unitObj.name
-	)
+--profession name -> sort index -> realm -> character name
+local function SortProfessions(a, b)
+	local nameA, nameB = a.skillData.name or "", b.skillData.name or ""
+	if nameA ~= nameB then return nameA < nameB end
+	local indexA, indexB = tonumber(a.sortIndex) or 0, tonumber(b.sortIndex) or 0
+	if indexA ~= indexB then return indexA < indexB end
+	local realmA, realmB = a.unitObj.realm or "", b.unitObj.realm or ""
+	if realmA ~= realmB then return realmA < realmB end
+	return (a.unitObj.name or "") < (b.unitObj.name or "")
 end
 
 -- Build a profession entry with all needed data
@@ -268,9 +268,7 @@ function Professions:CreateList()
 
 	-- Sort by profession name, then sort index, then realm, then name
 	if #usrData > 0 then
-		table.sort(usrData, function(a, b)
-			return CreateSortKey(a) < CreateSortKey(b)
-		end)
+		table.sort(usrData, SortProfessions)
 
 		-- Build sorted list with headers
 		Professions.professionList = BuildSortedList(usrData)
@@ -419,92 +417,49 @@ function Professions:SearchAllRecipes()
 	Professions.professionList = {}
 
 	local results = {}
-	local getSpellInfo = BSYC.API and BSYC.API.GetSpellInfo
-	local getRecipeInfo = BSYC.API and BSYC.API.GetRecipeInfo
+	local searchLower = strlower(searchText)
+	--the same recipe is known by many characters, so only look each one up once per search
+	local recipeCache = {}
+	local colorCache = {}
 
-	-- Iterate over all characters
 	for unitObj in Data:IterateUnits() do
 		if not unitObj.isGuild and unitObj.data.professions then
-			-- Iterate over all professions for this character
 			for _, skillData in pairs(unitObj.data.professions) do
 				if skillData and skillData.categories then
-					-- Iterate over all categories for this profession
+					local isClassic = skillData.isClassic and true or false
 					for _, category in pairs(skillData.categories) do
-						if category.recipes and category.recipes ~= "" then
-							-- Parse the recipe list
-							local recipeList = {strsplit("|", category.recipes)}
-							for _, recipeStr in ipairs(recipeList) do
-								if recipeStr and recipeStr ~= "" then
-									local recipeID, recipeName, iconTexture, linkType, isClassic
+						local recipes = category.recipes
+						if recipes and recipes ~= "" then
+							for recipeStr in recipes:gmatch("[^|]+") do
+								local cacheKey = (isClassic and "c" or "r") .. recipeStr
+								local recipe = recipeCache[cacheKey]
+								if not recipe then
+									local recipeID, recipeName, iconTexture, linkType = BSYC:GetRecipeDisplay(recipeStr, isClassic)
+									recipeName = recipeName or ("Unknown Recipe ("..tostring(recipeID)..")")
+									recipe = {
+										recipeID = recipeID,
+										recipeName = recipeName,
+										recipeIcon = iconTexture,
+										linkType = linkType,
+										match = strlower(recipeName):find(searchLower, 1, true) ~= nil,
+									}
+									recipeCache[cacheKey] = recipe
+								end
 
-									-- Determine if this is Classic or Retail
-									if skillData.isClassic then
-										-- Classic format: "id:type"
-										local numericID, typeStr = string_match(recipeStr, "^(%d+):(%w+)$")
-										recipeID = numericID and tonumber(numericID) or tonumber(recipeStr)
-										linkType = typeStr
-
-										if linkType == "enchant" then
-											-- Enchant uses spell ID
-											if getSpellInfo then
-												local sName, _, sIcon = getSpellInfo(recipeID)
-												if sName then
-													recipeName = sName
-													iconTexture = sIcon or "Interface\\Icons\\INV_Misc_QuestionMark"
-												end
-											end
-										else
-											-- Item ID
-											local itemName, _, _, _, _, _, _, _, _, itemIcon = GetItemInfo(recipeID)
-											if itemName then
-												recipeName = itemName
-												iconTexture = itemIcon or "Interface\\Icons\\INV_Misc_QuestionMark"
-											end
-										end
-										isClassic = true
-									else
-										-- Retail: recipeID is the spellID
-										recipeID = tonumber(recipeStr)
-										linkType = nil
-										isClassic = false
-
-										-- Try to get recipe info
-										local recipe_info = getRecipeInfo and getRecipeInfo(recipeID)
-										local gName, _, gIcon
-										if getSpellInfo then
-											gName, _, gIcon = getSpellInfo(recipeID)
-										end
-
-										if recipe_info and recipe_info.name then
-											recipeName = recipe_info.name
-											iconTexture = recipe_info.icon
-										elseif gName then
-											recipeName = gName
-											iconTexture = gIcon
-										end
-									end
-
-									-- If no name was retrieved, use a placeholder
-									if not recipeName then
-										recipeName = "Unknown Recipe ("..tostring(recipeID)..")"
-									end
-
-									-- Match search keyword (case-insensitive)
-									local searchLower = strlower(searchText)
-									if recipeName and strlower(recipeName):find(searchLower, 1, true) then
-										table_insert(results, {
-											recipeName = recipeName,
-											recipeID = recipeID,
-											recipeIcon = iconTexture or "Interface\\Icons\\INV_Misc_QuestionMark",
-											linkType = linkType,
-											isClassic = isClassic,
-											professionName = skillData.name,
-											unitName = unitObj.name,
-											unitRealm = unitObj.realm,
-											colorized = Tooltip:ColorizeUnit(unitObj, true, false, true, true),
-											tierName = category.name,
-										})
-									end
+								if recipe.match then
+									colorCache[unitObj] = colorCache[unitObj] or Tooltip:ColorizeUnit(unitObj, true, false, true, true)
+									table_insert(results, {
+										recipeName = recipe.recipeName,
+										recipeID = recipe.recipeID,
+										recipeIcon = recipe.recipeIcon,
+										linkType = recipe.linkType,
+										isClassic = isClassic,
+										professionName = skillData.name,
+										unitName = unitObj.name,
+										unitRealm = unitObj.realm,
+										colorized = colorCache[unitObj],
+										tierName = category.name,
+									})
 								end
 							end
 						end

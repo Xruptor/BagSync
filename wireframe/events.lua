@@ -32,6 +32,7 @@ local GetCursorMoney = _G.GetCursorMoney
 local GetPlayerTradeMoney = _G.GetPlayerTradeMoney
 local next = _G.next
 local pairs = _G.pairs
+local GetTime = _G.GetTime
 
 local StartTimer = BSYC.StartTimer
 local StopTimer = BSYC.StopTimer
@@ -49,7 +50,6 @@ local ScannerSendMail = Scanner.SendMail
 local ScannerSaveVoidBank = Scanner.SaveVoidBank
 local ScannerSaveGuildBank = Scanner.SaveGuildBank
 local ScannerSaveGuildBankMoney = Scanner.SaveGuildBankMoney
-local ScannerSaveEquipment = Scanner.SaveEquipment
 local ScannerSaveAuctionHouse = Scanner.SaveAuctionHouse
 local ScannerProcessCurrencyTransfer = Scanner.ProcessCurrencyTransfer
 local ScannerGetBagSlots = Scanner.GetBagSlots
@@ -71,6 +71,30 @@ local function GenericHook(self, hookKey, targetTable, funcName, handler)
 	end
 end
 
+--Crafting can pull reagents straight out of the bank and warband bank without the bank being open.  Those updates come in
+--while we aren't at the bank, so hold onto them and save them once the craft goes through.
+local CRAFT_BANK_WINDOW = 2
+local craftTime = 0
+local closedBankPending = {}
+local closedBankAllowed = {}
+
+local function IsCraftingFromBank()
+	return BSYC.IsBankTabsActive and (GetTime() - craftTime) <= CRAFT_BANK_WINDOW
+end
+
+--only read a bank bag while the bank is closed if the client still has its slots, otherwise we would wipe it
+local function SaveClosedBankBag(bagid)
+	local getNumSlots = BSYC.API.GetContainerNumSlots
+	local numSlots = getNumSlots and getNumSlots(bagid)
+	if not numSlots or numSlots < 1 then return false end
+	ScannerSaveBag(Scanner, "bank", bagid)
+	return true
+end
+
+local function IsBankContainer(bagid)
+	return Scanner.IsBank(Scanner, bagid) or Scanner.IsBankBag(Scanner, bagid)
+end
+
 local function ProcessQueuedBag(bagid)
 	if Scanner.IsBackpack(Scanner, bagid) or Scanner.IsBackpackBag(Scanner, bagid) or
 	   Scanner.IsKeyring(Scanner, bagid) or Scanner.IsReagentBag(Scanner, bagid) then
@@ -78,17 +102,23 @@ local function ProcessQueuedBag(bagid)
 		return true
 	end
 
-	if Scanner.IsBank(Scanner, bagid) or Scanner.IsBankBag(Scanner, bagid) then
+	local allowClosed = closedBankAllowed[bagid]
+	closedBankAllowed[bagid] = nil
+
+	if IsBankContainer(bagid) then
 		if Unit.atBank then
 			ScannerSaveBag(Scanner, "bank", bagid)
 			return true
+		end
+		if allowClosed then
+			return SaveClosedBankBag(bagid)
 		end
 		return false
 	end
 
 	if Scanner.IsWarbandBank(Scanner, bagid) then
 		-- Warband bank updates are processed but not counted in totalProcessed to preserve legacy debug output.
-		ScannerSaveWarbandBank(Scanner, bagid)
+		ScannerSaveWarbandBank(Scanner, bagid, allowClosed)
 	end
 
 	return false
@@ -99,38 +129,6 @@ local function RegisterScannerEventHandler(self, eventName, scannerMethod)
 	self:RegisterEvent(eventName, function()
 		Scanner[scannerMethod](Scanner)
 	end)
-end
-
--- Helper to reset currency retry counters.
---
--- The currency scanner (scanner.lua:RetryCurrencyScan) uses per-player retry
--- counters stored on the Scanner table when the currency API isn't ready yet:
---   Scanner._currencyRetryCount_<name>-<realm>  (per-character key)
---   Scanner._currencyRetryCount_startup_pending (fallback before player info is available)
---
--- These counters self-clean on success or after 5 failed attempts, but this
--- function acts as a safety net to wipe any stale counters that might linger
--- across character switches, reloads, or edge cases where a retry was
--- interrupted. Called from CURRENCY_DISPLAY_UPDATE to ensure a clean slate
--- before forcing a currency save.
-local function ResetCurrencyRetryCounters()
-	local resetCount = 0
-	for key in pairs(Scanner) do
-		if type(key) == "string" and key:match("^_currencyRetryCount_") then
-			Scanner[key] = nil
-			resetCount = resetCount + 1
-			Debug(BSYC_DL.FINE, "ResetCurrencyRetryCounters - Reset:", key)
-		end
-	end
-	Debug(BSYC_DL.FINE, "ResetCurrencyRetryCounters - Total reset:", resetCount)
-
-	-- Also reset the startup pending retry counter if it exists
-	if Scanner._currencyRetryCount_startup_pending then
-		Debug(BSYC_DL.FINE, "ResetCurrencyRetryCounters - Reset startup_pending counter, was:", Scanner._currencyRetryCount_startup_pending)
-		Scanner._currencyRetryCount_startup_pending = nil
-	else
-		Debug(BSYC_DL.FINE, "ResetCurrencyRetryCounters - startup_pending counter was already nil")
-	end
 end
 
 -- Helper to queue bag updates for issue #458
@@ -157,6 +155,10 @@ function Events:QueueProfessionUpdate()
 	StartTimer(BSYC, "ProfessionScan", 1, Scanner, "SaveProfessions")
 end
 
+function Events:QueueCraftUpdate()
+	StartTimer(BSYC, "CraftScan", 1, Scanner, "SaveCraftProfession")
+end
+
 function Events:OnEnable()
 	Debug(BSYC_DL.INFO, "OnEnable")
 
@@ -173,9 +175,9 @@ function Events:OnEnable()
 	-- Track inventory changes for issue #458 - items like Imperial Silk
 	registerEvent(self, "UNIT_INVENTORY_CHANGED", "HandleInventoryChanged")
 
-	-- Retail (Dragonflight+): Use TRADE_SKILL_CRAFT_RESULT for targeted crafting detection
+	--crafting result, this is also when the reagents taken from the bank get saved
 	if C_TradeSkillUI and C_TradeSkillUI.GetRecipeInfo then
-		registerEvent(self, "TRADE_SKILL_CRAFT_RESULT", "HandleTradeSkillCraftResult")
+		registerEvent(self, "TRADE_SKILL_ITEM_CRAFTED_RESULT", "HandleTradeSkillCraftResult")
 	end
 
 	registerEvent(self, "QUEST_ACCEPTED", "HandleQuestEvent")
@@ -188,12 +190,22 @@ function Events:OnEnable()
 		registerEvent(self, "TRADE_SKILL_UPDATE", "OnTradeSkillUpdate")
 	end
 	registerEvent(self, "TRADE_SKILL_DATA_SOURCE_CHANGED", "OnTradeSkillDataSourceChanged")
+	--Classic Era and TBC Enchanting
+	if _G.GetNumCrafts then
+		registerEvent(self, "CRAFT_SHOW", "QueueCraftUpdate")
+		registerEvent(self, "CRAFT_UPDATE", "QueueCraftUpdate")
+	end
 
 	registerEvent(self, "MAIL_INBOX_UPDATE")
 	registerEvent(self, "MAIL_SEND_SUCCESS")
 	GenericHook(self, "_sendMailHooked", nil, "SendMail", function(mailTo)
 		ScannerSendMail(Scanner, mailTo, false)
 	end)
+
+	--auctions that expire or get cancelled go back to the mailbox, sold ones are removed
+	registerEvent(self, "AUCTION_HOUSE_AUCTIONS_EXPIRED")
+	registerEvent(self, "AUCTION_CANCELED")
+	registerEvent(self, "AUCTION_HOUSE_SHOW_FORMATTED_NOTIFICATION")
 
 	registerEvent(self, "PLAYERBANKSLOTS_CHANGED")
 	if BSYC.IsBankTabsActive then
@@ -214,7 +226,7 @@ function Events:OnEnable()
 		RegisterScannerEventHandler(self, "PLAYERREAGENTBANKSLOTS_CHANGED", "SaveReagents")
 		RegisterScannerEventHandler(self, "REAGENTBANK_PURCHASED", "SaveReagents")
 	else
-		if BSYC.tracking then BSYC.tracking.reagents = false end
+		BSYC:SetModuleUnavailable("reagents")
 		if BSYC.db and BSYC.db.player then BSYC.db.player.reagents = nil end
 		Debug(BSYC_DL.WARN, "Module-Inactive", "reagents")
 	end
@@ -223,7 +235,7 @@ function Events:OnEnable()
 	if CanUseVoidStorage and GetVoidItemInfo then
 		RegisterScannerEventHandler(self, "VOID_TRANSFER_DONE", "SaveVoidBank")
 	else
-		if BSYC.tracking then BSYC.tracking.void = false end
+		BSYC:SetModuleUnavailable("void")
 		if BSYC.db and BSYC.db.player then BSYC.db.player.void = nil end
 		Debug(BSYC_DL.WARN, "Module-Inactive", "void")
 	end
@@ -234,17 +246,17 @@ function Events:OnEnable()
 		registerEvent(self, "GUILDBANK_UPDATE_MONEY")
 		registerEvent(self, "GUILDBANK_UPDATE_WITHDRAWMONEY")
 	else
-		if BSYC.tracking then BSYC.tracking.guild = false end
+		BSYC:SetModuleUnavailable("guild")
 		Debug(BSYC_DL.WARN, "Module-Inactive", "guild")
 	end
 
 	--check to see if warband banks are even enabled on server, the scanners check isWarbandActive themselves
 	BSYC:RefreshWarbandState("login")
 	if BSYC.hasWarbandAPI then
-		registerEvent(self, "PLAYER_ACCOUNT_BANK_TAB_SLOTS_CHANGED", "QueueWarbandScan")
+		registerEvent(self, "PLAYER_ACCOUNT_BANK_TAB_SLOTS_CHANGED")
 		RegisterScannerEventHandler(self, "ACCOUNT_MONEY", "SaveWarbandBankMoney")
 	else
-		if BSYC.tracking then BSYC.tracking.warband = false end
+		BSYC:SetModuleUnavailable("warband")
 	end
 	if not BSYC.isWarbandActive then
 		Debug(BSYC_DL.WARN, "Module-Inactive", "warband")
@@ -269,7 +281,7 @@ function Events:OnEnable()
 			)
 		end
 	else
-		if BSYC.tracking then BSYC.tracking.currency = false end
+		BSYC:SetModuleUnavailable("currency")
 		Debug(BSYC_DL.WARN, "Module-Inactive", "currency")
 	end
 
@@ -336,6 +348,31 @@ function Events:BAGSYNC_EVENT_AUCTION(_, isOpen, isReady)
 	Debug(BSYC_DL.DEBUG, "BAGSYNC_EVENT_AUCTION", isOpen, isReady)
 	if isOpen and isReady then
 		ScannerSaveAuctionHouse(Scanner)
+	elseif isOpen and Unit.RequestOwnedAuctions then
+		Unit:RequestOwnedAuctions()
+	end
+end
+
+function Events:AUCTION_HOUSE_AUCTIONS_EXPIRED(_, auctionID)
+	if not auctionID or not BSYC.tracking.auction then return end
+	Scanner:RemoveAuction(auctionID, nil, true)
+end
+
+function Events:AUCTION_CANCELED(_, auctionID)
+	if not auctionID or not BSYC.tracking.auction then return end
+	Scanner:RemoveAuction(auctionID, nil, true)
+end
+
+function Events:AUCTION_HOUSE_SHOW_FORMATTED_NOTIFICATION(_, notification, itemName, auctionID)
+	if not BSYC.tracking.auction or not notification then return end
+	local AHNotify = Enum and Enum.AuctionHouseNotification
+	if not AHNotify then return end
+
+	--the old auction house doesn't send an auctionID, so fall back to the item name in the notification
+	if notification == AHNotify.AuctionSold then
+		Scanner:RemoveAuction(auctionID, not auctionID and itemName, false)
+	elseif notification == AHNotify.AuctionExpired then
+		Scanner:RemoveAuction(auctionID, not auctionID and itemName, true)
 	end
 end
 
@@ -368,12 +405,34 @@ function Events:MAIL_SEND_SUCCESS()
 	ScannerSendMail(Scanner, nil, true)
 end
 
-function Events:PLAYERBANKSLOTS_CHANGED()
+function Events:PLAYERBANKSLOTS_CHANGED(_, slot)
+	Debug(BSYC_DL.SL3, "PLAYERBANKSLOTS_CHANGED", slot, Unit.atBank, BSYC.IsBankTabsActive, BSYC.IsBankBagSlotsActive)
 	--bank tabs have no root container, on Forever this fires when a bag is put in or taken out of a bank tab
 	if BSYC.IsBankTabsActive then
-		self:QueueBankRescan()
+		if Unit.atBank then
+			self:QueueBankRescan()
+		else
+			--crafting with reagents from a bank tab, the slot is the tab number
+			local tabIndex = BSYC.BankTabIndex
+			local bagid = tabIndex and tonumber(slot) and (tabIndex.first + slot - 1)
+			if bagid and bagid <= tabIndex.last then
+				self:BAG_UPDATE(nil, bagid)
+			end
+		end
 	else
 		ScannerSaveBank(Scanner, true)
+	end
+end
+
+function Events:PLAYER_ACCOUNT_BANK_TAB_SLOTS_CHANGED(_, slot)
+	if Unit.atBank or Unit.atWarbandBank then
+		self:QueueWarbandScan()
+		return
+	end
+	--crafting with reagents from a warband tab, the slot is the tab number
+	local bagid = BSYC.WarbandIndex and tonumber(slot) and BSYC.WarbandIndex.tabs[slot]
+	if bagid then
+		self:BAG_UPDATE(nil, bagid)
 	end
 end
 
@@ -398,8 +457,9 @@ function Events:PLAYER_MONEY()
 	end
 end
 
+--swapping an equipment set fires this for every slot, so wait until they're done
 function Events:PLAYER_EQUIPMENT_CHANGED()
-	ScannerSaveEquipment(Scanner)
+	StartTimer(BSYC, "SaveEquipment", 0.2, Scanner, "SaveEquipment")
 end
 
 -- Track inventory changes for issue #458 - incremental updates only
@@ -419,6 +479,17 @@ end
 function Events:BAG_UPDATE(_, bagid)
 	Debug(BSYC_DL.SL3, "BAG_UPDATE", bagid)
 	if not bagid then return end
+
+	--bank updates while the bank is closed only count if they came from crafting
+	if BSYC.IsBankTabsActive and not Unit.atBank and not Unit.atWarbandBank
+		and (IsBankContainer(bagid) or Scanner.IsWarbandBank(Scanner, bagid)) then
+		if IsCraftingFromBank() then
+			closedBankAllowed[bagid] = true
+		else
+			closedBankPending[bagid] = GetTime()
+			return
+		end
+	end
 
 	local queue = self.SpamBagQueue
 	if not queue then
@@ -521,11 +592,19 @@ function Events:GuildBank_Changed()
 	end
 end
 
-function Events:CURRENCY_DISPLAY_UPDATE()
-	Debug(BSYC_DL.FINE, "CURRENCY_DISPLAY_UPDATE ENTRY - tracking.currency:", BSYC.tracking.currency)
+function Events:CURRENCY_DISPLAY_UPDATE(_, currencyID, quantity)
+	Debug(BSYC_DL.FINE, "CURRENCY_DISPLAY_UPDATE ENTRY - tracking.currency:", BSYC.tracking.currency, currencyID, quantity)
 
 	if not BSYC.tracking.currency then
 		Debug(BSYC_DL.FINE, "CURRENCY_DISPLAY_UPDATE EXIT - tracking.currency is false")
+		return
+	end
+
+	--opening and closing the currency headers during our own scan can fire this again
+	if Scanner.isScanningCurrency then return end
+
+	--one currency changed that we already know about, no need for a full scan
+	if currencyID and Scanner:UpdateCurrency(currencyID, quantity) then
 		return
 	end
 
@@ -539,11 +618,10 @@ function Events:CURRENCY_DISPLAY_UPDATE()
 		return
 	end
 
-	ResetCurrencyRetryCounters()
-
-	-- Pass skipRetry=true to force save regardless of listSize state
-	Debug(BSYC_DL.FINE, "CURRENCY_DISPLAY_UPDATE - Queueing SaveCurrency with skipRetry=true in 1 second")
-	StartTimer(BSYC, "CURRENCY_DISPLAY_UPDATE", 1, Scanner, "SaveCurrency", false, true)
+	--a fresh update from the server, so start the retries over
+	Scanner.currencyRetries = nil
+	StopTimer(BSYC, "SaveCurrency_Retry")
+	StartTimer(BSYC, "CURRENCY_DISPLAY_UPDATE", 1, Scanner, "SaveCurrency", false)
 end
 
 function Events:PLAYER_REGEN_ENABLED()
@@ -554,16 +632,22 @@ function Events:PLAYER_REGEN_ENABLED()
 	self.doCurrencyUpdate = nil
 	Debug(BSYC_DL.FINE, "PLAYER_REGEN_ENABLED - Unregistered PLAYER_REGEN_ENABLED, cleared doCurrencyUpdate flag")
 
-	-- Pass skipRetry=true to force save regardless of listSize state
-	Debug(BSYC_DL.FINE, "PLAYER_REGEN_ENABLED - Queueing SaveCurrency with skipRetry=true in 1 second")
-	StartTimer(BSYC, "CURRENCY_DISPLAY_UPDATE", 1, Scanner, "SaveCurrency", false, true)
+	StartTimer(BSYC, "CURRENCY_DISPLAY_UPDATE", 1, Scanner, "SaveCurrency", false)
 end
 
 -- Modern Retail (Dragonflight+) crafting event - ONLY fires for actual crafts
-function Events:HandleTradeSkillCraftResult(_, craftingResult)
-	if not craftingResult or not craftingResult.success then return end
+function Events:HandleTradeSkillCraftResult()
+	Debug(BSYC_DL.SL1, "TRADE_SKILL_ITEM_CRAFTED_RESULT", "Crafting complete - queueing bag update")
+	craftTime = GetTime()
 
-	Debug(BSYC_DL.SL1, "TRADE_SKILL_CRAFT_RESULT", craftingResult.recipeID, craftingResult.success, "Crafting complete - queueing bag update")
+	--the bank updates for the reagents can show up just before the craft result does
+	for bagid, seen in pairs(closedBankPending) do
+		closedBankPending[bagid] = nil
+		if (craftTime - seen) <= CRAFT_BANK_WINDOW then
+			self:BAG_UPDATE(nil, bagid)
+		end
+	end
+
 	QueueBagUpdates()
 end
 

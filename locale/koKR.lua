@@ -232,13 +232,6 @@ L.SortTooltipByTotals = "BagSync의 툴팁에 알파벳 순이 아닌 총 갯수
 L.SortByCustomSortOrder = "사용자 정렬 순서로 정렬합니다."
 L.CustomSortInfo = "오름차순으로 정렬합니다. (1,2,3)"
 L.CustomSortInfoWarn = "|cFF99CC33주의: 반드시 숫자만 사용합니다! (-1,0,3,4)|r"
-L.DisplayShowUniqueItemsTotals = "이 설정을 사용하면 아이템 상태와 상관없이 고유 아이템의 합계가 추가됩니다. |cFF99CC33(추천함)|r."
-L.DisplayShowUniqueItemsTotals_2 = [[
-\n|cffff7d0a[전설아이템]|r은 이름은 같지만 다른 상태를 가질 수 있습니다. (예:능력치가 다름) 이런 이유로 각각의 개별 아이템이 되어 합계에 표시되지 않습니다. 이 설정을 사용하게 되면 이러한 체계를 무시하고 동일한 이름의 아이템은 같은 종류로 합계에 표시됩니다.\n\n이 설정을 사용하지 않으면 앞서 언급한대로 개별적으로 합계가 표시됩니다. 정확하게 동일한 상태를 가진 아이템만 동일한 합계로 표시됩니다. |cFFDF2B2B(추천하지 않음)|r"
-Disabling this option will display the item counts independently as item stats will be taken into consideration. Item totals will only display for each character that share the same unique item with the exact same stats. |cFFDF2B2B(추천하지 않음)|r
-]]
-L.DisplayShowUniqueItemsTotalsTitle = "고유 아이템 툴팁에 합계 표시"
-L.DisplayShowUniqueItemsEnableText = "고유 아이템 합계를 사용"
 L.ColorPrimary = "주 BagSync 툴팁 색상"
 L.ColorSecondary = "보조 BagSync 툴팁 색상"
 L.ColorTotal = "BagSync [총] 툴팁 색상"

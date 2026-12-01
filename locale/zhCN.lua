@@ -234,14 +234,6 @@ L.SortTooltipByTotals = "按总量排序，而非字母顺序。"
 L.SortByCustomSortOrder = "按自定义排序顺序排序。"
 L.CustomSortInfo = "列表按升序排列（1、2、3）"
 L.CustomSortInfoWarn = "|cFF99CC33注意：仅使用数字！例如：（-1、0、3、4、37、99、-45）|r"
-L.DisplayShowUniqueItemsTotals = "启用此选项后，无论物品属性如何，独特物品都将计入总物品数量。|cFF99CC33（推荐）|r。"
-L.DisplayShowUniqueItemsTotals_2 = [[
-某些物品如|cffff7d0a[传说物品]|r可能名称相同但属性不同。由于这些物品彼此独立处理，它们有时不计入总物品数量。启用此选项将完全忽略独特物品属性，只要它们共享相同的物品名称，就视为相同物品。
-
-禁用此选项将根据物品属性独立显示物品数量。物品总计将仅对拥有完全相同属性的独特物品的每个角色显示。|cFFDF2B2B（不推荐）|r
-]]
-L.DisplayShowUniqueItemsTotalsTitle = "显示独特物品提示框总量"
-L.DisplayShowUniqueItemsEnableText = "启用独特物品总量统计。"
 L.ColorPrimary = "BagSync 主提示框颜色。"
 L.ColorSecondary = "BagSync 辅助提示框颜色。"
 L.ColorTotal = "BagSync [总计]提示框颜色。"

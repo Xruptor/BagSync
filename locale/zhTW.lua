@@ -230,14 +230,6 @@ L.SortTooltipByTotals = "排序根據總數而非字母順序。"
 L.SortByCustomSortOrder = "排序依據自定義順序。"
 L.CustomSortInfo = "列表上使用升序排序 (1,2,3)"
 L.CustomSortInfoWarn = "|cFF99CC33注意：只能使用數字！ (-1,0,3,4)|r"
-L.DisplayShowUniqueItemsTotals = "啟用該選項將允許物品總數量增加獨特的物品,無論物品的統計訊息。|cFF99CC33（推薦）|r"
-L.DisplayShowUniqueItemsTotals_2 = [[
-某些物品例如 |cffff7d0a[Legendaries]|r 可以共享相同的名字但具有不同的統計數據。由於這些物品是彼此獨立處理,因此有時不計入總物品數。啟用此選項將完全忽略獨特的物品統計數據並一視同仁,,只要它們共享相同的物品名稱。
-
-禁用此選項將獨立顯示物品計數,因此將考慮物品統計訊息。物品總數將只顯示每個游戲角色共享相同的唯一物品和完全相同的統計數據|cFFDF2B2B(不推薦)|r
-]]
-L.DisplayShowUniqueItemsTotalsTitle = "在鼠標提示上顯示唯一物品的總數"
-L.DisplayShowUniqueItemsEnableText = "啟用唯一物品的總數"
 L.ColorPrimary = "主要BagSync提示顏色"
 L.ColorSecondary = "輔助BagSync提示顏色"
 L.ColorTotal = "BagSync [總計]提示顏色"

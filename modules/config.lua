@@ -727,17 +727,6 @@ local displayTable = {
 				},
 			},
 		},
-		{
-			type = "group",
-			title = L.DisplayShowUniqueItemsTotalsTitle,
-			titleColor = TITLE_WHITE,
-			inline = true,
-			items = {
-				{ type = "text", font = "GameFontNormal", text = L.DisplayShowUniqueItemsTotals },
-				{ type = "text", font = "GameFontNormal", text = L.DisplayShowUniqueItemsTotals_2 },
-				{ type = "toggle", label = L.DisplayShowUniqueItemsEnableText, bind = { "opt", "enableShowUniqueItemsTotals" }, dirty = "tooltips" },
-			},
-		},
 	},
 }
 

@@ -16,13 +16,13 @@ local ipairs = _G.ipairs
 local strmatch = _G.strmatch
 local strlower = _G.string.lower
 local strgsub = _G.string.gsub
+local strsub = _G.string.sub
 local tconcat = _G.table.concat
 local tsort = _G.table.sort
 
 local GetAutoCompleteRealms = _G.GetAutoCompleteRealms
 local GetRealmName = _G.GetRealmName
 local UnitName = _G.UnitName
-local GetUnitName = _G.GetUnitName
 local UnitFactionGroup = _G.UnitFactionGroup
 local UnitClass = _G.UnitClass
 local UnitRace = _G.UnitRace
@@ -111,24 +111,108 @@ local function NormalizeRealmSingle(realm)
 	return cor, rws, lc
 end
 
---WoW Forever characters have a first name and a surname (UnitName returns them separately), only the full name is unique
+--WoW Forever names are unique across the whole region, so a character's surname is part of its name
+local RegionalUniqueNamesEnabled = _G.RegionalUniqueNamesEnabled
+local NameSeparators = _G.Constants and _G.Constants.CharacterNameSeparatorConsts
+local SURNAME_SEPARATOR = (NameSeparators and NameSeparators.CHARACTERNAME_SURNAME_SEPARATOR) or " "
+
+function Unit:IsRegionalNames()
+	if RegionalUniqueNamesEnabled then
+		local ok, enabled = pcall(RegionalUniqueNamesEnabled)
+		if ok and enabled ~= nil then return enabled and true or false end
+	end
+	return BSYC.IsForever and true or false
+end
+
+--Forever characters have a first name and a surname, only the full name is unique.
+--UnitName can hand back the full name in one piece, or the surname as the second value, so handle both.
+--GetUnitName isn't used here since on Forever its second argument decides whether the surname is shown at all.
 local function GetPlayerName()
 	local name, surname = UnitName("player")
-	if not BSYC.IsForever then
+	if not name or not Unit:IsRegionalNames() then
 		return name
 	end
 
-	if GetUnitName then
-		local ok, fullName = pcall(GetUnitName, "player", false)
-		if ok and type(fullName) == "string" and fullName ~= "" and fullName ~= _G.UNKNOWNOBJECT then
-			return fullName
-		end
-	end
-
-	if type(surname) == "string" and surname ~= "" and name then
-		return name .. " " .. surname
+	if type(surname) == "string" and surname ~= "" and not name:find(SURNAME_SEPARATOR..surname, 1, true) then
+		return name .. SURNAME_SEPARATOR .. surname
 	end
 	return name
+end
+
+--WoW Forever replaced realms with rulesets.  Every character on the same ruleset shares one world, but they can be
+--spread over different servers underneath.  So on Forever characters are saved under their ruleset (Forever PvE, Forever PvP, etc..)
+local FOREVER_REALM_PREFIX = "Forever "
+local playerRealm
+
+local function IsGameRuleActive(rule)
+	local gameRules = _G.C_GameRules
+	if not rule or not gameRules or not gameRules.IsGameRuleActive then return false end
+	local ok, isActive = pcall(gameRules.IsGameRuleActive, rule)
+	return ok and isActive and true or false
+end
+
+function Unit:GetForeverRuleset()
+	if not self:IsRegionalNames() then return end
+	local rules = Enum and Enum.GameRule
+	if not rules or not _G.C_GameRules then return end
+	--a client without the ruleset game rules keeps using the server name
+	if not rules.PvPRuleset and not rules.RPRuleset and not rules.HardcoreRuleset then return end
+
+	if IsGameRuleActive(rules.HardcoreRuleset) then return "Hardcore" end
+
+	local isPvP, isRP = IsGameRuleActive(rules.PvPRuleset), IsGameRuleActive(rules.RPRuleset)
+	if isPvP and isRP then return "RP-PvP" end
+	if isPvP then return "PvP" end
+	if isRP then return "RP" end
+	return "PvE"
+end
+
+--the realm the player is saved under, the server name everywhere except on Forever
+function Unit:GetPlayerRealm()
+	if playerRealm then return playerRealm end
+
+	local ruleset = self:GetForeverRuleset()
+	if ruleset then
+		playerRealm = FOREVER_REALM_PREFIX .. ruleset
+		Debug(BSYC_DL.INFO, "GetPlayerRealm", playerRealm, GetRealmName())
+		return playerRealm
+	end
+	return GetRealmName()
+end
+
+function Unit:IsForeverRealm(realm)
+	return type(realm) == "string" and strsub(realm, 1, #FOREVER_REALM_PREFIX) == FOREVER_REALM_PREFIX
+end
+
+--every Forever realm starts with "Forever", so the short name is the ruleset instead of the first few letters
+--(Forever PvE, Forever PvP, Forever RP, Forever RP-PvP, Forever Hardcore)
+function Unit:GetShortRealmName(realm)
+	if not realm then return "" end
+	if self:IsForeverRealm(realm) then
+		return strsub(realm, #FOREVER_REALM_PREFIX + 1)
+	end
+	return strsub(realm, 1, 5)
+end
+
+--older versions saved Forever characters under their server, which ends with the ruleset in English in every region
+--(CAMWOW EU5 Realm 5 PvE, CAMWOW US1 Realm 2 PVP, CAMWOW US1 Realm 9 RPPVP, CAMWOW US2 Realm 9 RP PvP, CAMWOW AU1 Realm 3 RP).
+--Since the 1.60.1 hotfix GetRealmName() is empty on Forever, so there will never be Hardcore servers saved by name.
+local FOREVER_SERVER_RULESETS = {
+	{ "rp[%s%-]?pvp$", "RP-PvP" },
+	{ "pvp$", "PvP" },
+	{ "[%s%-]rp$", "RP" },
+	{ "pve$", "PvE" },
+}
+
+function Unit:GetForeverRealmFromServer(server)
+	if type(server) ~= "string" or self:IsForeverRealm(server) then return end
+	local lower = strlower(server)
+	for i = 1, #FOREVER_SERVER_RULESETS do
+		local check = FOREVER_SERVER_RULESETS[i]
+		if lower:find(check[1]) then
+			return FOREVER_REALM_PREFIX .. check[2]
+		end
+	end
 end
 
 local function GetPlayerMoney()
@@ -242,25 +326,37 @@ Unit:RegisterEvent("BANKFRAME_OPENED")
 Unit:RegisterEvent("BANKFRAME_CLOSED")
 
 -- Auction house data processing handlers
-if C_AuctionHouse then
+if not BSYC.IsLegacyAH then
+	--the auction house only loads your own auctions when you click the Auctions tab, so ask for them ourselves once the
+	--auction house is ready for another request, then save the full list when it comes back
+	function Unit:RequestOwnedAuctions()
+		self.queryOwnedAuctions = true
+	end
+
 	function Unit:AUCTION_HOUSE_THROTTLED_SYSTEM_READY()
-		--if we created an auction, then query the player owned auctions but don't push event yet
-		if self.auctionCreated then
-			if C_AuctionHouse.QueryOwnedAuctions then
-				C_AuctionHouse.QueryOwnedAuctions({})
-			end
-			self.auctionCreated = false
-			return
+		if not self.queryOwnedAuctions or not self.atAuction then return end
+		self.queryOwnedAuctions = false
+		if C_AuctionHouse.QueryOwnedAuctions then
+			C_AuctionHouse.QueryOwnedAuctions({})
 		end
+	end
+
+	function Unit:OWNED_AUCTIONS_UPDATED()
 		self:SendMessage('BAGSYNC_EVENT_AUCTION', self.atAuction, true)
 	end
 
 	function Unit:AUCTION_HOUSE_AUCTION_CREATED()
-		self.auctionCreated = true
+		self:RequestOwnedAuctions()
+	end
+
+	function Unit:AUCTION_CANCELED()
+		self:RequestOwnedAuctions()
 	end
 
 	Unit:RegisterEvent('AUCTION_HOUSE_THROTTLED_SYSTEM_READY')
+	Unit:RegisterEvent('OWNED_AUCTIONS_UPDATED')
 	Unit:RegisterEvent('AUCTION_HOUSE_AUCTION_CREATED')
+	Unit:RegisterEvent('AUCTION_CANCELED')
 else
 	function Unit:AUCTION_OWNED_LIST_UPDATE()
 		self:SendMessage('BAGSYNC_EVENT_AUCTION', self.atAuction, true)
@@ -276,8 +372,13 @@ end
 function Unit:DoRealmCollection(source)
 	Debug(BSYC_DL.TRACE, "DoRealmCollection", source)
 
-	local realmName = GetRealmName()
-	Realms = GetAutoCompleteRealms and GetAutoCompleteRealms() or nil
+	local realmName = self:GetPlayerRealm()
+	--Forever rulesets don't have connected realms, the servers GetAutoCompleteRealms lists are all part of the ruleset
+	if self:IsForeverRealm(realmName) then
+		Realms = nil
+	else
+		Realms = GetAutoCompleteRealms and GetAutoCompleteRealms() or nil
+	end
 	if not Realms or #Realms == 0 then
 		Realms = { realmName }
 	end
@@ -347,7 +448,7 @@ end
 function Unit:GetUnitAddress(unit)
 	if not Unit.realmKey then Unit:DoRealmCollection("GetUnitAddress") end
 
-	local realmName = GetRealmName()
+	local realmName = Unit:GetPlayerRealm()
 	local playerName = GetPlayerName()
 
 	if not unit then
@@ -369,7 +470,7 @@ end
 function Unit:GetPlayerInfo(bypassDebug)
 	if not Unit.realmKey then Unit:DoRealmCollection("GetPlayerInfo") end
 
-	local realmName = GetRealmName()
+	local realmName = Unit:GetPlayerRealm()
 	local playerName = GetPlayerName()
 	local faction = UnitFactionGroup("player")
 	local guildName, _, _, guildRealm = GetGuildInfo("player")
@@ -391,8 +492,13 @@ function Unit:GetPlayerInfo(bypassDebug)
 	unit.guid = UnitGUID("player")
 	unit.guild = guildName
 	if unit.guild then
-		--we need to check for Normalized realm names that will cause issues since they are missing spaces and hyphens and won't match GetRealmName()
-		unit.guildrealm = self:GetTrueRealmName(guildRealm or realmName)
+		if self:IsForeverRealm(realmName) then
+			--Forever guilds belong to the ruleset, the same as the characters
+			unit.guildrealm = realmName
+		else
+			--we need to check for Normalized realm names that will cause issues since they are missing spaces and hyphens and won't match GetRealmName()
+			unit.guildrealm = self:GetTrueRealmName(guildRealm or realmName)
+		end
 	end
 	unit.gender = UnitSex("player")
 

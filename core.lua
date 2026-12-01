@@ -134,6 +134,7 @@ BSYC.API.GetItemCount = (C_Item and C_Item.GetItemCount) or GetItemCount
 -- WoW Forever (16001) runs the 12.x API without the deprecation fallbacks, so the old globals are nil there
 BSYC.API.GetItemQualityColor = (C_Item and C_Item.GetItemQualityColor) or GetItemQualityColor
 BSYC.API.IsEquippableItem = (C_Item and C_Item.IsEquippableItem) or IsEquippableItem
+BSYC.API.GetDetailedItemLevelInfo = (C_Item and C_Item.GetDetailedItemLevelInfo) or GetDetailedItemLevelInfo
 BSYC.API.GetSpellInfo = (C_Spell and C_Spell.GetSpellInfo) or GetSpellInfo
 BSYC.API.GetSpellLink = (C_Spell and C_Spell.GetSpellLink) or GetSpellLink
 BSYC.API.GetRecipeInfo = (C_TradeSkillUI and C_TradeSkillUI.GetRecipeInfo) or nil
@@ -180,6 +181,43 @@ if BSYC.IsBankTabsActive then
 	BSYC.IsBankBagSlotsActive = (Enum.BagIndex.Characterbanktab and C_Bank and C_Bank.ShouldUsePlayerBagsInBank) and true or false
 end
 BSYC.IsReagentBagActive = (Constants.InventoryConstants.NumReagentBagSlots or 0) > 0
+
+--modules the client doesn't support (void storage, guild bank, etc..) are only turned off for the session.
+--the saved tracking option is left alone, so they come back on their own if the client ever supports them.
+BSYC.unavailable = BSYC.unavailable or {}
+
+function BSYC:SetupTracking()
+	self.tracking = setmetatable({}, {
+		__index = function(_, key)
+			if BSYC.unavailable[key] then return false end
+			local saved = BSYC.options and BSYC.options.tracking
+			return saved and saved[key]
+		end,
+		__newindex = function(_, key, value)
+			BSYC.options.tracking[key] = value
+		end,
+	})
+end
+
+function BSYC:SetModuleUnavailable(key)
+	self.unavailable[key] = true
+	--older versions saved false here, clear it so the default is used again if the module becomes available
+	local saved = self.options and self.options.tracking
+	if saved and saved[key] == false then
+		saved[key] = nil
+	end
+end
+
+--Classic Era and Anniversary still use the old auction house, even though the client has the C_AuctionHouse functions
+local function IsLegacyAuctionHouse()
+	if not C_AuctionHouse or not C_AuctionHouse.GetNumOwnedAuctions then return true end
+	if type(IsUsingLegacyAuctionClient) == "function" then
+		local ok, isLegacy = pcall(IsUsingLegacyAuctionClient)
+		if ok then return isLegacy and true or false end
+	end
+	return false
+end
+BSYC.IsLegacyAH = IsLegacyAuctionHouse()
 
 --hasWarbandAPI means the client has the warband bank system, isWarbandActive means it can actually be used.
 --WoW Forever has the whole account bank API but it's locked, Blizzard only shows it when CanViewBank(Account) is true.
@@ -510,8 +548,111 @@ function BagSync_ShowWindow(windowName)
 	end
 end
 
---This function will always return the base short itemID if no count is provided or if the count is less than 1.
---Note: In addition to above, the base itemID is returned as an integer unless the item has bonusID, in which case the itemID with bonusID string is returned.
+--C_Spell.GetSpellInfo returns a table, the old global GetSpellInfo returns name, rank, icon.  Returns name and icon for both.
+function BSYC:GetSpellNameIcon(spell)
+	local getSpellInfo = self.API.GetSpellInfo
+	if not spell or not getSpellInfo then return end
+	local info, _, icon = getSpellInfo(spell)
+	if type(info) == "table" then
+		return info.name, info.iconID
+	end
+	return info, icon
+end
+
+local UNKNOWN_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
+
+--Returns recipeID, name, icon and link type for a saved recipe.
+--Classic recipes are saved as "id:type" (enchant uses a spellID, everything else an itemID), Retail recipes are a spellID.
+function BSYC:GetRecipeDisplay(recipeStr, isClassic)
+	if isClassic then
+		local numericID, linkType = recipeStr:match("^(%d+):(%w+)$")
+		local recipeID = tonumber(numericID) or tonumber(recipeStr)
+		local name, icon
+		if linkType == "enchant" then
+			name, icon = self:GetSpellNameIcon(recipeID)
+		elseif recipeID then
+			local itemName, _, _, _, _, _, _, _, _, itemIcon = self.API.GetItemInfo(recipeID)
+			name, icon = itemName, itemIcon
+		end
+		return recipeID, name, icon or UNKNOWN_ICON, linkType
+	end
+
+	local recipeID = tonumber(recipeStr)
+	local getRecipeInfo = self.API.GetRecipeInfo
+	local recipeInfo = recipeID and getRecipeInfo and getRecipeInfo(recipeID)
+	if recipeInfo and recipeInfo.name then
+		return recipeID, recipeInfo.name, recipeInfo.icon or UNKNOWN_ICON
+	end
+	local name, icon = self:GetSpellNameIcon(recipeID)
+	return recipeID, name, icon or UNKNOWN_ICON
+end
+
+--Reads what makes one copy of an item different from another with the same itemID:
+--bonusIDs (Retail, "id:id:id") and the random suffix (Classic "of the Monkey" items, "suffixID" or "suffixID:uniqueID").
+--Also works on the old saved format (12345::::::::::::3:6652:1498:8767) when "item:" is added in front of it.
+function BSYC:GetItemVariant(link)
+	if type(link) ~= "string" then return end
+	local itemString = link:match("item:([%-%d:]+)")
+	if not itemString then return end
+
+	--item:itemID:enchantID:gem1:gem2:gem3:gem4:suffixID:uniqueID:linkLevel:specID:modifiersMask:itemContext:numBonusIDs:bonusID1...
+	local parts = { strsplit(":", itemString) }
+
+	local bonus
+	local numBonus = tonumber(parts[13])
+	if numBonus and numBonus > 0 then
+		local bonusIDs = {}
+		for i = 14, 13 + numBonus do
+			local bonusID = tonumber(parts[i])
+			if not bonusID then break end
+			bonusIDs[#bonusIDs + 1] = bonusID
+		end
+		if #bonusIDs > 0 then
+			bonus = table.concat(bonusIDs, ":")
+		end
+	end
+
+	local suffix
+	local suffixID = tonumber(parts[7])
+	if suffixID and suffixID ~= 0 then
+		--negative suffixes scale their stats by the uniqueID, so that has to be kept with it
+		local uniqueID = tonumber(parts[8])
+		suffix = (suffixID < 0 and uniqueID) and (suffixID .. ":" .. uniqueID) or tostring(suffixID)
+	end
+
+	return bonus, suffix
+end
+
+function BSYC:GetItemBonusIDs(link)
+	return (self:GetItemVariant(link))
+end
+
+--Builds an item link from a saved itemID and its bonus/suffix options, used to show the exact item in the Details window
+function BSYC:GetVariantItemLink(itemID, bonus, suffix)
+	if not itemID then return end
+	if type(bonus) ~= "string" or bonus == "" then bonus = nil end
+	if type(suffix) ~= "string" or suffix == "" then suffix = nil end
+	if not bonus and not suffix then return end
+
+	local suffixID, uniqueID
+	if suffix then
+		suffixID, uniqueID = strsplit(":", suffix)
+	end
+
+	local link = "item:" .. itemID .. string.rep(":", 6) .. (suffixID or "")
+	if uniqueID or bonus then
+		link = link .. ":" .. (uniqueID or "")
+	end
+	if bonus then
+		local numBonus = select("#", strsplit(":", bonus))
+		link = link .. string.rep(":", 5) .. numBonus .. ":" .. bonus
+	end
+	return link
+end
+
+--Returns the base itemID, with ";count" added when the count is more than 1.
+--Items are always saved and counted by their base itemID.  If the item has bonusIDs or a random suffix they are saved as options
+--(bonus=, suffix=) for that one item, only the Details window uses them to show the differences between items with the same itemID.
 BSYC.__parseCache = BSYC.__parseCache or {}
 BSYC.__parseCacheSize = BSYC.__parseCacheSize or 0
 
@@ -570,7 +711,6 @@ function BSYC:ParseItemLink(link, count)
 		end
 	end
 
-	local result = link:match("item:([%d:]+)")
 	local shortID = self:GetShortItemID(link)
 	local skipCache = false
 
@@ -594,33 +734,22 @@ function BSYC:ParseItemLink(link, count)
 
 		if fixedLink then
 			link = fixedLink
-			result = link:match("item:([%d:]+)")
 			shortID = self:GetShortItemID(link)
 		end
 	end
 
-	if result then
-		local linkSplit = { strsplit(":", result) }
-		result = shortID
+	local bonus, suffix = self:GetItemVariant(link)
 
-		if #linkSplit > 13 then
-			local bonusCount = tonumber(linkSplit[13]) or 0
-
-			if bonusCount > 0 then
-				for i = 2, #linkSplit do
-					if i < 13 or i > (13 + bonusCount) then
-						linkSplit[i] = ""
-					end
-				end
-				result = table.concat(linkSplit, ":")
-			end
-		end
-	end
-
-	link = result or shortID
+	link = shortID
 	if not link then return end
 
-	if count > 1 then
+	if bonus or suffix then
+		local opts = (bonus and "bonus=" .. bonus) or ""
+		if suffix then
+			opts = (bonus and (opts .. "|") or "") .. "suffix=" .. suffix
+		end
+		link = link .. ";" .. count .. ";" .. opts
+	elseif count > 1 then
 		link = link .. ";" .. count
 	end
 
