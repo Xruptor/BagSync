@@ -207,6 +207,8 @@ local FOREVER_SERVER_RULESETS = {
 function Unit:GetForeverRealmFromServer(server)
 	if type(server) ~= "string" or self:IsForeverRealm(server) then return end
 	local lower = strlower(server)
+	--every Forever server starts with CAMWOW, so a normal realm is never touched even if its name ends the same way
+	if strsub(lower, 1, 6) ~= "camwow" then return end
 	for i = 1, #FOREVER_SERVER_RULESETS do
 		local check = FOREVER_SERVER_RULESETS[i]
 		if lower:find(check[1]) then
