@@ -1,6 +1,6 @@
 # Drop this file into .github/workflows/ in any of your WoW addon repos.
 # It runs daily and on manual dispatch. When interface numbers have increased:
-#   1. Updates ## Interface: in every .toc file (numbers never decrease)
+#   1. Updates ## Interface: in every .toc file (live numbers only; a PTR number is corrected down)
 #   2. Bumps ## Version: by one decimal in the MAIN addon .toc only
 #      (the .toc whose filename matches the repo name, e.g. BagSync.toc)
 #   3. Commits everything and dispatches release.yml to tag + package.
@@ -8,11 +8,18 @@
 # Version format: X.Y where Y is a plain integer incremented by 1.
 #   20.28 → 20.29,  20.99 → 20.100,  12.5 → 12.6  (never rolls over)
 #
-# Sources (LIVE clients only — PTR/beta/alpha branches are excluded):
-#   1. warcraft.wiki.gg Template:LatestPatchInfo  — community-curated
+# Sources (LIVE clients only — PTR/beta/alpha are excluded):
+#   LIVE-CONFIRMED tier — these two decide the number for every flavor that has one:
+#   1. Blizzard Ribbit (us.version.battle.net)    — Blizzard's own patch servers
 #   2. Gethe/wow-ui-source version.txt (live branches only, no ptr/ptr2)
-#   3. BigWigsMods/BigWigs BigWigs.toc            — well-maintained, all flavors
-#   4. DeadlyBossMods DBM-Core.toc               — secondary cross-check
+#   3. wago.tools /api/builds/<product>/latest — a mirror of Blizzard's patch-server
+#      data, contacted ONLY for a flavor where both of the above came up empty.
+#   If none of the three answers for a flavor, that flavor is skipped (TOC left as-is).
+#   Cataclysm (40402) and Wrath (30405) are deliberately left alone: whatever
+#   number a TOC already has for them is kept, never changed.
+#   Logged for reference only (never decide a number for a flavor with a live source):
+#   - warcraft.wiki.gg Template:LatestPatchInfo
+#   - BigWigs / DBM TOCs — both list PTR builds
 #
 # Interface number rule: numbers are REPLACED per flavor group each run.
 # The script trusts the authoritative live sources and will correct a
@@ -51,15 +58,24 @@ jobs:
         id: collect
         run: |
           python3 - <<'PYEOF'
-          import urllib.request, re, os, sys, json
+          import urllib.request, urllib.error, re, os, sys, json, time
 
-          def fetch(url):
-              try:
-                  req = urllib.request.Request(url, headers={"User-Agent": "wow-toc-updater/1.0"})
-                  return urllib.request.urlopen(req, timeout=15).read().decode()
-              except Exception as e:
-                  print(f"  WARNING: could not fetch {url}: {e}", file=sys.stderr)
-                  return ""
+          def fetch(url, attempts=4):
+              """GET with retries. One transient failure (timeout, 429, 5xx) must
+              never be mistaken for 'this source has no data'."""
+              last = None
+              for i in range(attempts):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "wow-toc-updater/1.0"})
+                      return urllib.request.urlopen(req, timeout=20).read().decode()
+                  except Exception as e:
+                      last = e
+                      if isinstance(e, urllib.error.HTTPError) and e.code in (403, 404, 410):
+                          break  # permanent, retrying won't help
+                      if i < attempts - 1:
+                          time.sleep(2 * (i + 1))
+              print(f"  WARNING: could not fetch {url}: {last}", file=sys.stderr)
+              return ""
 
           def version_to_iface(version_str):
               """'12.1.0.69875' or '12.1.0' → 120100"""
@@ -84,11 +100,16 @@ jobs:
               if   110000 <= n <= 119999: return "tww"           # The War Within (old retail)
               return None  # outside known range → ignore
 
-          # Groups to include in the final TOC line.
-          # "tww" (The War Within, 110000-119999) is intentionally excluded —
-          # those addons target retail (Midnight) only, not the old TWW client.
-          # "forever" is the Classic Forever beta — included here, remove if unwanted.
-          INCLUDE_GROUPS = {"retail", "mop", "cata", "wrath_titan", "wrath", "tbc", "classic_era", "forever"}
+          # Groups this script maintains.
+          # "tww" (110000-119999) is intentionally excluded and is stripped from TOCs.
+          # "cata" (40402) and "wrath" (30405) are intentionally NOT maintained: they
+          # have no live source any more, so a TOC's existing numbers are left alone.
+          INCLUDE_GROUPS = {"retail", "mop", "wrath_titan", "tbc", "classic_era", "forever"}
+
+          # Flavors that have a live source. A number is written for these ONLY when
+          # Ribbit, Gethe or (last resort) wago.tools answered; otherwise the group is
+          # skipped and the TOC keeps what it has. BigWigs/DBM/wiki never decide these.
+          LIVE_REQUIRED = {"retail", "mop", "tbc", "classic_era", "wrath_titan", "forever"}
 
           # How far ahead the wiki is allowed to be vs the consensus of non-wiki
           # sources before we consider it suspect (a PTR/beta entry).
@@ -97,23 +118,28 @@ jobs:
           # When wiki is ahead at all, we use the consensus (non-wiki) value.
           WIKI_TRUST_DELTA = 0
 
-          # Three-tier tracking:
-          #   gethe_best  — Gethe/wow-ui-source LIVE branches only (Blizzard-authoritative)
+          # One bucket per source tier:
+          #   gethe_best  — Gethe/wow-ui-source LIVE branches   (live-confirmed)
+          #   ribbit_best — Blizzard Ribbit patch-server data    (live-confirmed)
           #   wiki_best   — warcraft.wiki.gg (live rows only after filtering)
-          #   other_best  — BigWigs, DBM (may include PTR builds in their TOC)
-          gethe_best = {}  # group → number from Gethe live branch (authoritative)
-          wiki_best  = {}  # group → max from wiki live rows
-          other_best = {}  # group → max from BigWigs/DBM (cross-check only)
+          #   other_best  — BigWigs, DBM (list PTR builds in their TOC — last resort)
+          gethe_best  = {}
+          ribbit_best = {}
+          wiki_best   = {}
+          other_best  = {}
+          wago_best   = {}   # wago.tools — last resort, only ever filled when the two above are empty
 
           def record(n, source):
               group = flavor_group(n)
               if group is None:
                   return
-              is_gethe = source.startswith("gethe:")
-              is_wiki  = source.startswith("wiki:")
-              if is_gethe:
+              if source.startswith("gethe:"):
                   bucket = gethe_best
-              elif is_wiki:
+              elif source.startswith("ribbit:"):
+                  bucket = ribbit_best
+              elif source.startswith("wago:"):
+                  bucket = wago_best
+              elif source.startswith("wiki:"):
                   bucket = wiki_best
               else:
                   bucket = other_best
@@ -221,6 +247,7 @@ jobs:
               "classic_era",    # Classic Era live
               "classic_anniversary",  # TBC Anniversary live
               "classic_titan",  # Wrath Titan Reforged live
+              "forever",        # WoW: Forever (1.60.1 = Ribbit 'wowf'; 'wow_classic_beta' is its PTR, never used)
           ]
           for branch in gethe_branches:
               url = f"https://raw.githubusercontent.com/Gethe/wow-ui-source/{branch}/version.txt"
@@ -232,6 +259,87 @@ jobs:
                   record(iface, f"gethe:{branch}")
               else:
                   print(f"  {branch}: could not parse '{text.strip()}'")
+
+          # ------------------------------------------------------------------
+          # Source 2b: Blizzard Ribbit — the patch servers themselves.
+          # One small pipe-delimited table per product; VersionsName is the live
+          # build (e.g. 12.1.7.71586). Only LIVE product codes are listed here —
+          # PTR/beta products (wowt, wow_beta, wow_classic_ptr, wow_classic_era_ptr,
+          # wow_classic_beta, ...) are deliberately absent.
+          # ------------------------------------------------------------------
+          print("\n=== Blizzard Ribbit (us.version.battle.net) ===")
+          ribbit_products = {
+              "wow":               "retail",
+              "wow_classic":       "mop",
+              "wow_classic_era":   "classic_era",
+              "wow_anniversary":   "tbc",
+              "wow_classic_titan": "wrath_titan",
+              "wowf":              "forever",
+          }
+
+          def parse_ribbit_versions(text):
+              """VersionsName from a Ribbit v2 'versions' table. Prefers the us row;
+              falls back to any row because Titan only publishes a cn row."""
+              header, rows = None, []
+              for line in text.splitlines():
+                  line = line.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  cols = line.split("|")
+                  if header is None:
+                      header = [c.split("!")[0].strip().lower() for c in cols]
+                      continue
+                  rows.append(dict(zip(header, cols)))
+              if header is None or "versionsname" not in header:
+                  return None
+              by_region = {r.get("region", ""): r.get("versionsname", "") for r in rows}
+              for region in ("us", "eu"):
+                  if by_region.get(region):
+                      return by_region[region]
+              return next((v for v in by_region.values() if v), None)
+
+          for product, expected_group in ribbit_products.items():
+              text = fetch(f"https://us.version.battle.net/v2/products/{product}/versions")
+              if not text:
+                  continue
+              name = parse_ribbit_versions(text)
+              iface = version_to_iface(name) if name else None
+              if iface is None:
+                  print(f"  {product}: could not parse Ribbit response")
+                  continue
+              if flavor_group(iface) != expected_group:
+                  print(f"  {product}: {name} → {iface} is not a '{expected_group}' number — ignored")
+                  continue
+              record(iface, f"ribbit:{product}")
+
+          # ------------------------------------------------------------------
+          # Source 2c: wago.tools — LAST RESORT. A third-party mirror of the same
+          # Blizzard patch-server data Ribbit serves (same product codes). Asked only
+          # about flavors where BOTH Ribbit and Gethe came up empty, so on a normal
+          # run it is never contacted. It can never override either of them.
+          # ------------------------------------------------------------------
+          group_to_product = {g: p for p, g in ribbit_products.items()}
+          still_missing = sorted((LIVE_REQUIRED & INCLUDE_GROUPS) - set(gethe_best) - set(ribbit_best))
+          if still_missing:
+              print("\n=== wago.tools (last resort: Ribbit and Gethe both empty for these) ===")
+          for g in still_missing:
+              product = group_to_product[g]
+              text = fetch(f"https://wago.tools/api/builds/{product}/latest")
+              if not text:
+                  continue
+              try:
+                  data = json.loads(text)
+                  if isinstance(data, list):   # be tolerant: newest by created_at, never "first"
+                      data = max(data, key=lambda r: r.get("created_at", ""))
+                  name = str(data.get("version", ""))
+              except Exception as e:
+                  print(f"  {product}: could not parse wago.tools response: {e}")
+                  continue
+              iface = version_to_iface(name)
+              if iface is None or flavor_group(iface) != g:
+                  print(f"  {product}: {name!r} is not a usable '{g}' number — ignored")
+                  continue
+              record(iface, f"wago:{product}")
 
           # ------------------------------------------------------------------
           # Source 3: BigWigsMods/BigWigs — single TOC covers all flavors
@@ -261,25 +369,56 @@ jobs:
 
           # ------------------------------------------------------------------
           # Assemble final list.
-          # Priority: Gethe live (Blizzard-authoritative) > wiki live rows > other
+          # Live-confirmed tier (Ribbit + Gethe) > wiki live rows > BigWigs/DBM.
           #
-          # Gethe live branches are Blizzard's own UI source mirror — they only
-          # ever reflect the actual live client, never PTR or beta. When Gethe
-          # has a number for a group it wins outright. BigWigs/DBM include PTR
-          # builds in their TOC so they are used only as a fallback when neither
-          # Gethe nor wiki have data for a group.
+          # Ribbit (Blizzard's patch servers) and Gethe (mirror of the live client's
+          # UI files) only ever describe the live client. If both answer they agree;
+          # if they differ, one of them lags a patch, so the newer wins. BigWigs/DBM
+          # list PTR builds in their TOC, so they only ever act as a last resort for
+          # a flavor with no live source (currently there is none).
           # ------------------------------------------------------------------
+          # FAIL CLOSED. BigWigs and DBM list PTR/beta builds in their TOCs (e.g. both
+          # list 120200 = 12.2 PTR next to live 120107), so they can't be trusted to
+          # pick a number. For every group that HAS a live Gethe branch, the number
+          # is written only if Gethe live answered. If it didn't, the group is
+          # skipped and the existing TOC value is left untouched until the next run.
+          for g in sorted((LIVE_REQUIRED & INCLUDE_GROUPS) - set(gethe_best) - set(ribbit_best) - set(wago_best)):
+              print(f"::warning::No live source (Ribbit, Gethe or wago.tools) answered for '{g}' — leaving its TOC number untouched this run")
+              print(f"  {g}: SKIPPED (wiki/BigWigs/DBM can carry PTR numbers)")
+          for g in sorted(set(wago_best) - set(gethe_best) - set(ribbit_best)):
+              print(f"::warning::Ribbit and Gethe were both unavailable for '{g}' — used wago.tools as a last resort")
+          for g in sorted((LIVE_REQUIRED & INCLUDE_GROUPS) & (set(gethe_best) ^ set(ribbit_best))):
+              only = "Gethe" if g in gethe_best else "Ribbit"
+              print(f"::notice::Only {only} answered for '{g}' this run (the other live source was unavailable)")
+
           print("\n=== Final arbitration ===")
           final_nums = []
-          all_groups = INCLUDE_GROUPS & (set(gethe_best) | set(wiki_best) | set(other_best))
+          all_groups = INCLUDE_GROUPS & (set(gethe_best) | set(ribbit_best) | set(wago_best) | set(wiki_best) | set(other_best))
           for group in all_groups:
               gethe_num = gethe_best.get(group, 0)
-              wiki_num  = wiki_best.get(group, 0)
-              other_num = other_best.get(group, 0)
+              ribbit_num = ribbit_best.get(group, 0)
+              wiki_num   = wiki_best.get(group, 0)
+              other_num  = other_best.get(group, 0)
+              wago_num   = wago_best.get(group, 0)
+              live_nums  = [n for n in (gethe_num, ribbit_num) if n]
+              last_resort = False
+              if not live_nums and wago_num:
+                  live_nums, last_resort = [wago_num], True
 
-              if gethe_num:
-                  winner = gethe_num
-                  reason = f"Gethe live authoritative ({gethe_num})"
+              if group in LIVE_REQUIRED and not live_nums:
+                  continue  # skipped above; never fall back to PTR-contaminated sources
+
+              if live_nums:
+                  winner = max(live_nums)
+                  if gethe_num and ribbit_num and gethe_num != ribbit_num:
+                      reason = f"live sources differ (Gethe {gethe_num}, Ribbit {ribbit_num}) — one lags a patch, using the newer"
+                      print(f"::notice::Gethe ({gethe_num}) and Ribbit ({ribbit_num}) disagree for '{group}' — using {winner}")
+                  elif last_resort:
+                      reason = "wago.tools only — Ribbit and Gethe were both unavailable"
+                  elif gethe_num and ribbit_num:
+                      reason = f"Gethe and Ribbit agree"
+                  else:
+                      reason = f"{'Gethe' if gethe_num else 'Ribbit'} live only; the other live source was unavailable"
               elif wiki_num and other_num:
                   if other_num <= wiki_num <= other_num + WIKI_TRUST_DELTA:
                       winner = wiki_num
@@ -350,6 +489,10 @@ jobs:
               if   110000 <= n <= 119999: return "tww"
               return "other"
 
+          # Groups we deliberately don't ship. They are removed from the TOC even
+          # if already present (The War Within, 110207, is no longer a live client).
+          DROP_GROUPS = {"tww"}
+
           def safe_merge(existing_line, new_line):
               """
               Replace interface numbers per flavor group with the authoritative
@@ -378,6 +521,9 @@ jobs:
               # Overwrite with authoritative live values (may go down for PTR fixes)
               for g, n in new_by_group.items():
                   merged[g] = n
+
+              for g in DROP_GROUPS:
+                  merged.pop(g, None)
 
               merged_nums = sorted(merged.values(), reverse=True)
               merged_line = "## Interface: " + ", ".join(str(n) for n in merged_nums)
